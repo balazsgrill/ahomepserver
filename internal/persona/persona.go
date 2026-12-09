@@ -22,6 +22,7 @@ type LLMConfig struct {
 	TokenKey    string   `yaml:"token_key" json:"token_key"`
 	Temperature *float64 `yaml:"temperature,omitempty" json:"temperature,omitempty"`
 	MaxTokens   int      `yaml:"max_tokens,omitempty" json:"max_tokens,omitempty"`
+	Timeout     string   `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 }
 
 // MCPServerConfig defines an external MCP server endpoint for a persona.

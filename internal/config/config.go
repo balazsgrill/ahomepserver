@@ -22,6 +22,7 @@ type Config struct {
 	TokensFile          string
 	APIKey              string
 	MaxAgentTurn        int
+	LLMTimeout          time.Duration
 }
 
 // Load parses command-line flags and environment variables into Config.
@@ -39,6 +40,7 @@ func Load() *Config {
 	flag.StringVar(&cfg.TokensFile, "tokens-file", getEnv("AHP_TOKENS_FILE", ""), "Optional KEY=VALUE file containing API tokens referenced by token_key")
 	flag.StringVar(&cfg.APIKey, "api-key", getEnv("AHP_API_KEY", ""), "Optional API key for authenticating HTTP requests")
 	flag.IntVar(&cfg.MaxAgentTurn, "max-turns", getIntEnv("AHP_MAX_AGENT_TURNS", 10), "Maximum tool-calling iterations per agent turn")
+	flag.DurationVar(&cfg.LLMTimeout, "llm-timeout", getDurationEnv("AHP_LLM_TIMEOUT", 90*time.Second), "HTTP timeout for each LLM API call (e.g. 90s, 3600s)")
 	flag.Parse()
 
 	return cfg

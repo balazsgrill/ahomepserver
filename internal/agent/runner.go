@@ -32,23 +32,37 @@ type Event struct {
 // EventCallback is invoked whenever the agent loop emits an Event.
 type EventCallback func(ev Event)
 
+// DefaultLLMTimeout is the default HTTP timeout for each LLM API call.
+const DefaultLLMTimeout = 90 * time.Second
+
 // Runner executes multi-step LLM + MCP tool loops for a Persona.
 type Runner struct {
 	tokens     *config.TokenResolver
 	httpClient *http.Client
 	maxTurns   int
+	llmTimeout time.Duration
 }
 
 // NewRunner creates a new agent Runner.
-func NewRunner(tokens *config.TokenResolver, maxTurns int) *Runner {
+func NewRunner(tokens *config.TokenResolver, maxTurns int, llmTimeout ...time.Duration) *Runner {
 	if maxTurns <= 0 {
 		maxTurns = 10
 	}
+	timeout := DefaultLLMTimeout
+	if len(llmTimeout) > 0 && llmTimeout[0] > 0 {
+		timeout = llmTimeout[0]
+	}
 	return &Runner{
 		tokens:     tokens,
-		httpClient: &http.Client{Timeout: 90 * time.Second},
+		httpClient: &http.Client{},
 		maxTurns:   maxTurns,
+		llmTimeout: timeout,
 	}
+}
+
+// LLMTimeout returns the configured per-LLM-call HTTP timeout.
+func (r *Runner) LLMTimeout() time.Duration {
+	return r.llmTimeout
 }
 
 type openAITool struct {
@@ -371,7 +385,20 @@ func (r *Runner) callLLM(
 		return openAIMessage{}, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	timeout := r.llmTimeout
+	if timeout <= 0 {
+		timeout = DefaultLLMTimeout
+	}
+	if rawTimeout := strings.TrimSpace(p.LLM.Timeout); rawTimeout != "" {
+		if parsed, parseErr := time.ParseDuration(rawTimeout); parseErr == nil && parsed > 0 {
+			timeout = parsed
+		}
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
 	if err != nil {
 		return openAIMessage{}, err
 	}

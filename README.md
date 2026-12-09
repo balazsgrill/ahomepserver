@@ -53,6 +53,7 @@ personas/
 | `-tokens-file` | `AHP_TOKENS_FILE` | *(empty)* | Optional `KEY=VALUE` file for resolving `token_key` references |
 | `-api-key` | `AHP_API_KEY` | *(empty)* | Optional API key (`X-API-Key`, `Authorization: Bearer`, or `?token=`) |
 | `-max-turns` | `AHP_MAX_AGENT_TURNS` | `10` | Max tool-calling iterations per agent turn |
+| `-llm-timeout` | `AHP_LLM_TIMEOUT` | `90s` | HTTP timeout for each LLM API call (e.g. `90s`, `3600s`) |
 
 ## Protocols & Endpoints
 

@@ -65,7 +65,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	runner := agent.NewRunner(tokens, cfg.MaxAgentTurn)
+	runner := agent.NewRunner(tokens, cfg.MaxAgentTurn, cfg.LLMTimeout)
 	srv := server.New(cfg, tokens, personaMgr, st, runner)
 
 	httpServer := &http.Server{
@@ -79,6 +79,7 @@ func main() {
 			"addr", cfg.ListenAddr,
 			"personas_dir", cfg.PersonasDir,
 			"scan_interval", cfg.ScanInterval.String(),
+			"llm_timeout", cfg.LLMTimeout.String(),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("HTTP server error", "err", err)
