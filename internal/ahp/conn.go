@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -139,6 +140,24 @@ func (c *ClientConn) CheckAuth() bool {
 	return c.authenticated
 }
 
+// IsSameOriginRequest reports whether r originates from the same origin as the server's embedded UI.
+func IsSameOriginRequest(r *http.Request) bool {
+	if secFetch := r.Header.Get("Sec-Fetch-Site"); secFetch != "" {
+		return secFetch == "same-origin"
+	}
+	if r.Host == "" {
+		return false
+	}
+	for _, hdr := range []string{"Origin", "Referer"} {
+		if raw := r.Header.Get(hdr); raw != "" {
+			if u, err := url.Parse(raw); err == nil && strings.EqualFold(u.Host, r.Host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // UpgradeHandler returns an http.HandlerFunc that upgrades incoming WebSocket connections to AHP.
 func UpgradeHandler(host *Host) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +177,7 @@ func UpgradeHandler(host *Host) http.HandlerFunc {
 					key = r.URL.Query().Get("apiKey")
 				}
 			}
-			if key == host.cfg.APIKey {
+			if key == host.cfg.APIKey || IsSameOriginRequest(r) {
 				authenticated = true
 			}
 		}

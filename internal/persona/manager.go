@@ -46,10 +46,11 @@ type GitOptions struct {
 // Manager monitors a personas folder (local OS directory or in-memory go-git repository)
 // at a specified cadence and maintains active personas in memory.
 type Manager struct {
-	dir          string
-	sourceType   string
-	interval     time.Duration
-	onReloadHook func()
+	dir           string
+	sourceType    string
+	interval      time.Duration
+	onReloadHook  func()
+	onChangeHooks []func()
 
 	// In-memory go-git fields
 	gitOpts    *GitOptions
@@ -103,6 +104,16 @@ func NewInMemoryGitRepoManager(repo *git.Repository, wtFS billy.Filesystem, subD
 		worktreeFS:   wtFS,
 		personas:     make(map[string]*Persona),
 	}
+}
+
+// OnChange registers a callback invoked after Scan() updates personas when a change is detected.
+func (m *Manager) OnChange(fn func()) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onChangeHooks = append(m.onChangeHooks, fn)
 }
 
 // Start performs an initial scan and launches the background polling loop until ctx is canceled.
@@ -196,7 +207,6 @@ func (m *Manager) Scan() (bool, error) {
 	now := time.Now().UTC()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	changed := gitRev != m.gitRevision || len(next) != len(m.personas)
 	if !changed {
@@ -224,6 +234,16 @@ func (m *Manager) Scan() (bool, error) {
 	m.scanErrors = errs
 	if changed || m.lastChangeAt.IsZero() {
 		m.lastChangeAt = now
+	}
+
+	var hooks []func()
+	if changed && len(m.onChangeHooks) > 0 {
+		hooks = append([]func(){}, m.onChangeHooks...)
+	}
+	m.mu.Unlock()
+
+	for _, fn := range hooks {
+		fn()
 	}
 
 	if len(errs) > 0 {

@@ -61,6 +61,11 @@ func (s *Server) Host() *ahp.Host {
 	return s.host
 }
 
+// SyncPersonas reconciles the AHP root and automation state from the persona manager.
+func (s *Server) SyncPersonas() {
+	s.host.SyncPersonasToRoot()
+}
+
 // Handler returns the root http.Handler with optional API key protection.
 func (s *Server) Handler() http.Handler {
 	return s.authMiddleware(s.mux)
@@ -128,7 +133,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				key = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 			}
 		}
-		if key == s.cfg.APIKey {
+		if key == s.cfg.APIKey || ahp.IsSameOriginRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -242,9 +247,7 @@ func (s *Server) handleGetPersona(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReloadPersonas(w http.ResponseWriter, _ *http.Request) {
 	changed, err := s.personas.Scan()
-	if changed {
-		s.host.SyncPersonasToRoot()
-	}
+	s.host.SyncPersonasToRoot()
 	resp := map[string]interface{}{
 		"changed": changed,
 		"status":  s.personas.Status(),

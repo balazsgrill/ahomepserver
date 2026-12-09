@@ -18,6 +18,8 @@ import (
 	"github.com/balazsgrill/ahomepserver/internal/persona"
 	"github.com/balazsgrill/ahomepserver/internal/store"
 	"github.com/coder/websocket"
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/google/uuid"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
@@ -572,5 +574,344 @@ func TestAHPReconnectAndReplay(t *testing.T) {
 	}
 	if len(replayRes.Actions) == 0 {
 		t.Errorf("expected replayed actions for missed session actions, got 0")
+	}
+}
+
+func TestAHPBackgroundGitRescanUpdatesRootAndAutomations(t *testing.T) {
+	remoteDir := t.TempDir()
+	remoteRepo, err := git.PlainInit(remoteDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit failed: %v", err)
+	}
+
+	bot1Dir := filepath.Join(remoteDir, "bot-one")
+	if err := os.MkdirAll(bot1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bot1Cfg := `
+id: bot-one
+name: Bot One
+llm:
+  endpoint: https://api.openai.com/v1
+  model: gpt-4o
+workflows:
+  - name: morning-check
+    description: Morning check
+    prompt_template: Run morning check
+`
+	if err := os.WriteFile(filepath.Join(bot1Dir, "config.yaml"), []byte(bot1Cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bot1Dir, "prompt.md"), []byte("You are Bot One."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rwt, err := remoteRepo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree failed: %v", err)
+	}
+	if _, err := rwt.Add("bot-one"); err != nil {
+		t.Fatalf("rwt.Add failed: %v", err)
+	}
+	sig := &object.Signature{Name: "Test", Email: "test@example.com", When: time.Now()}
+	if _, err := rwt.Commit("initial bot-one", &git.CommitOptions{Author: sig}); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	t.Cleanup(mgrCancel)
+
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewGitManager(persona.GitOptions{URL: remoteDir}, 25*time.Millisecond, tokens.Reload)
+	if err := pMgr.Start(mgrCtx); err != nil {
+		t.Fatalf("pMgr.Start failed: %v", err)
+	}
+
+	cfg := &config.Config{
+		DatabaseURL:  "memory://",
+		ScanInterval: 25 * time.Millisecond,
+		MaxAgentTurn: 5,
+	}
+	host := ahp.NewHost(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ahp", ahp.UpgradeHandler(host))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+	rpc, err := newWSRPC(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("newWSRPC failed: %v", err)
+	}
+	defer rpc.Close()
+
+	initResp, err := rpc.Call(ctx, "initialize", ahptypes.InitializeParams{
+		Channel:              "ahp-root://",
+		ProtocolVersions:     []string{"1.1.0"},
+		ClientId:             "git-rescan-client",
+		InitialSubscriptions: []string{"ahp-root://", "ahp-automations://"},
+	})
+	if err != nil || initResp.SuccessResponse == nil {
+		t.Fatalf("initialize failed: %+v, err: %v", initResp, err)
+	}
+	var initRes ahptypes.InitializeResult
+	if err := json.Unmarshal(initResp.SuccessResponse.Result, &initRes); err != nil {
+		t.Fatalf("unmarshal initRes failed: %v", err)
+	}
+	if len(initRes.Snapshots) != 2 {
+		t.Fatalf("expected 2 initial snapshots, got %d", len(initRes.Snapshots))
+	}
+	if len(initRes.Snapshots[0].State.Root.Agents) != 1 || initRes.Snapshots[0].State.Root.Agents[0].Provider != "bot-one" {
+		t.Fatalf("expected 1 initial agent bot-one, got %+v", initRes.Snapshots[0].State.Root.Agents)
+	}
+	if len(initRes.Snapshots[1].State.Automations.Entries) != 1 {
+		t.Fatalf("expected 1 initial automation, got %+v", initRes.Snapshots[1].State.Automations.Entries)
+	}
+
+	// Commit a 2nd persona with workflow to remote Git repo
+	bot2Dir := filepath.Join(remoteDir, "bot-two")
+	if err := os.MkdirAll(bot2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bot2Cfg := `
+id: bot-two
+name: Bot Two
+llm:
+  endpoint: https://api.openai.com/v1
+  model: gpt-4o
+workflows:
+  - name: nightly-check
+    description: Nightly check
+    prompt_template: Run nightly check
+`
+	if err := os.WriteFile(filepath.Join(bot2Dir, "config.yaml"), []byte(bot2Cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bot2Dir, "prompt.md"), []byte("You are Bot Two."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rwt.Add("bot-two"); err != nil {
+		t.Fatalf("rwt.Add bot-two failed: %v", err)
+	}
+	if _, err := rwt.Commit("add bot-two", &git.CommitOptions{Author: sig}); err != nil {
+		t.Fatalf("Commit bot-two failed: %v", err)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer waitCancel()
+
+	gotAgentsChanged := false
+	for !gotAgentsChanged {
+		msg, err := rpc.ReadMessage(waitCtx)
+		if err != nil {
+			t.Fatalf("timed out waiting for root/agentsChanged after background git rescan: %v", err)
+		}
+		if msg.Notification == nil || msg.Notification.Method != "action" {
+			continue
+		}
+		var env ahptypes.ActionEnvelope
+		if err := json.Unmarshal(msg.Notification.Params, &env); err != nil {
+			t.Fatalf("unmarshal ActionEnvelope failed: %v", err)
+		}
+		if act, ok := env.Action.Value.(*ahptypes.RootAgentsChangedAction); ok {
+			if len(act.Agents) == 2 {
+				gotAgentsChanged = true
+			}
+		}
+	}
+
+	rootSnap, err := host.GetSnapshot(ctx, "ahp-root://")
+	if err != nil {
+		t.Fatalf("GetSnapshot root failed: %v", err)
+	}
+	if len(rootSnap.State.Root.Agents) != 2 {
+		t.Fatalf("expected 2 agents in ahp-root:// snapshot, got %d", len(rootSnap.State.Root.Agents))
+	}
+
+	autoSnap, err := host.GetSnapshot(ctx, "ahp-automations://")
+	if err != nil {
+		t.Fatalf("GetSnapshot automations failed: %v", err)
+	}
+	if len(autoSnap.State.Automations.Entries) != 2 {
+		t.Fatalf("expected 2 automations in ahp-automations:// snapshot, got %d", len(autoSnap.State.Automations.Entries))
+	}
+	foundNightly := false
+	for _, ent := range autoSnap.State.Automations.Entries {
+		if ent.Resource == "ahp-automation:/bot-two-nightly-check" {
+			foundNightly = true
+			break
+		}
+	}
+	if !foundNightly {
+		t.Errorf("expected bot-two nightly-check automation in ahp-automations://, got %+v", autoSnap.State.Automations.Entries)
+	}
+}
+
+func TestAHPStartupWithZeroPersonasBroadcastsWhenAdded(t *testing.T) {
+	tempDir := t.TempDir()
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(tempDir, 0, nil)
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatalf("initial Scan failed: %v", err)
+	}
+
+	cfg := &config.Config{
+		DatabaseURL:  "memory://",
+		PersonasDir:  tempDir,
+		MaxAgentTurn: 5,
+	}
+	host := ahp.NewHost(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ahp", ahp.UpgradeHandler(host))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+	rpc, err := newWSRPC(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("newWSRPC failed: %v", err)
+	}
+	defer rpc.Close()
+
+	initResp, err := rpc.Call(ctx, "initialize", ahptypes.InitializeParams{
+		Channel:              "ahp-root://",
+		ProtocolVersions:     []string{"1.1.0"},
+		ClientId:             "zero-start-client",
+		InitialSubscriptions: []string{"ahp-root://"},
+	})
+	if err != nil || initResp.SuccessResponse == nil {
+		t.Fatalf("initialize failed: %+v, err: %v", initResp, err)
+	}
+
+	// Add first persona to disk and trigger scan
+	pDir := filepath.Join(tempDir, "first-bot")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte("id: first-bot\nname: First Bot\nllm:\n  endpoint: https://api.openai.com/v1\n  model: gpt-4o\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("You are First Bot."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+
+	gotBroadcast := false
+	for !gotBroadcast {
+		msg, err := rpc.ReadMessage(waitCtx)
+		if err != nil {
+			t.Fatalf("expected root/agentsChanged broadcast after adding first persona: %v", err)
+		}
+		if msg.Notification == nil || msg.Notification.Method != "action" {
+			continue
+		}
+		var env ahptypes.ActionEnvelope
+		if err := json.Unmarshal(msg.Notification.Params, &env); err != nil {
+			t.Fatal(err)
+		}
+		if act, ok := env.Action.Value.(*ahptypes.RootAgentsChangedAction); ok {
+			if len(act.Agents) == 1 && act.Agents[0].Provider == "first-bot" {
+				gotBroadcast = true
+			}
+		}
+	}
+
+	snap, err := host.GetSnapshot(ctx, "ahp-root://")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.State.Root.Agents) != 1 || snap.State.Root.Agents[0].Provider != "first-bot" {
+		t.Fatalf("expected first-bot in ahp-root:// snapshot, got %+v", snap.State.Root.Agents)
+	}
+}
+
+func TestAHPWebSocketAuthSameOriginAndAPIKey(t *testing.T) {
+	tempDir := t.TempDir()
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(tempDir, 0, nil)
+	_, _ = pMgr.Scan()
+
+	cfg := &config.Config{
+		DatabaseURL:  "memory://",
+		PersonasDir:  tempDir,
+		APIKey:       "secret-ws-key",
+		MaxAgentTurn: 5,
+	}
+	host := ahp.NewHost(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ahp", ahp.UpgradeHandler(host))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+
+	dialAndSubscribe := func(targetURL string, headers http.Header) *ahptypes.JsonRpcMessage {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, targetURL, &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			t.Fatalf("websocket.Dial failed: %v", err)
+		}
+		rpc := &wsRPC{conn: conn, nextID: 1, inbox: make(chan *ahptypes.JsonRpcMessage, 50)}
+		defer rpc.Close()
+
+		resp, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: "ahp-root://"})
+		if err != nil {
+			t.Fatalf("subscribe call failed: %v", err)
+		}
+		return resp
+	}
+
+	// 1. External WS client without credentials -> ErrorCodeAuthRequired
+	resp := dialAndSubscribe(wsURL, nil)
+	if resp.ErrorResponse == nil || resp.ErrorResponse.Error.Code != ahptypes.ErrorCodeAuthRequired {
+		t.Fatalf("expected ErrorCodeAuthRequired for unauthenticated WS client, got %+v", resp)
+	}
+
+	// 2. Cross-site WS client even with matching Origin -> ErrorCodeAuthRequired
+	crossHeaders := http.Header{}
+	crossHeaders.Set("Origin", ts.URL)
+	crossHeaders.Set("Sec-Fetch-Site", "cross-site")
+	resp = dialAndSubscribe(wsURL, crossHeaders)
+	if resp.ErrorResponse == nil || resp.ErrorResponse.Error.Code != ahptypes.ErrorCodeAuthRequired {
+		t.Fatalf("expected ErrorCodeAuthRequired for cross-site WS client, got %+v", resp)
+	}
+
+	// 3. Same-origin WS client with matching Origin -> succeeds
+	sameOriginHeaders := http.Header{}
+	sameOriginHeaders.Set("Origin", ts.URL)
+	resp = dialAndSubscribe(wsURL, sameOriginHeaders)
+	if resp.SuccessResponse == nil {
+		t.Fatalf("expected same-origin WS client with matching Origin to succeed, got %+v", resp)
+	}
+
+	// 4. Same-origin WS client with Sec-Fetch-Site: same-origin -> succeeds
+	secFetchHeaders := http.Header{}
+	secFetchHeaders.Set("Sec-Fetch-Site", "same-origin")
+	resp = dialAndSubscribe(wsURL, secFetchHeaders)
+	if resp.SuccessResponse == nil {
+		t.Fatalf("expected same-origin WS client with Sec-Fetch-Site: same-origin to succeed, got %+v", resp)
+	}
+
+	// 5. WS client with ?token=secret-ws-key -> succeeds
+	resp = dialAndSubscribe(wsURL+"?token=secret-ws-key", nil)
+	if resp.SuccessResponse == nil {
+		t.Fatalf("expected ?token= WS client to succeed, got %+v", resp)
 	}
 }

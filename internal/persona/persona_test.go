@@ -1,8 +1,10 @@
 package persona
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,4 +255,79 @@ func writeBillyFile(t *testing.T, fsys billy.Filesystem, path, content string) {
 		t.Fatalf("Write(%s): %v", path, err)
 	}
 	f.Close()
+}
+
+func TestManagerOnChangeCallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	mgr := NewManager(tmpDir, 25*time.Millisecond, nil)
+
+	var calls atomic.Int32
+	var seenCount atomic.Int32
+	mgr.OnChange(func() {
+		calls.Add(1)
+		// Calling List() inside OnChange must not deadlock and must see the updated personas.
+		seenCount.Store(int32(len(mgr.List())))
+	})
+
+	// Initial scan on empty dir: gitRev=="" and len(next)==0 == len(m.personas) -> changed=false
+	changed, err := mgr.Scan()
+	if err != nil {
+		t.Fatalf("initial empty Scan failed: %v", err)
+	}
+	if changed {
+		t.Fatalf("expected changed=false on empty dir")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 OnChange calls on unchanged empty scan, got %d", calls.Load())
+	}
+
+	// Add a persona and run Scan() -> OnChange fires once with 1 persona visible via List()
+	pDir := filepath.Join(tmpDir, "alpha-bot")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte("id: alpha-bot\nname: Alpha Bot\nllm:\n  endpoint: https://api.openai.com/v1\n  model: gpt-4o\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err = mgr.Scan()
+	if err != nil || !changed {
+		t.Fatalf("expected changed=true, err=nil; got changed=%v err=%v", changed, err)
+	}
+	if calls.Load() != 1 || seenCount.Load() != 1 {
+		t.Fatalf("expected 1 OnChange call seeing 1 persona, got calls=%d seen=%d", calls.Load(), seenCount.Load())
+	}
+
+	// Second scan with no changes -> OnChange must NOT fire
+	changed, err = mgr.Scan()
+	if err != nil || changed {
+		t.Fatalf("expected changed=false, err=nil; got changed=%v err=%v", changed, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected OnChange not to fire on unchanged scan, got %d", calls.Load())
+	}
+
+	// Start background loop and modify prompt.md -> OnChange fires asynchronously
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if calls.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected OnChange to fire from background polling loop, got calls=%d", calls.Load())
+	}
 }

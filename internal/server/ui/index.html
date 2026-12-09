@@ -251,7 +251,7 @@
       <button class="tab-btn" onclick="switchTab('agents', this)">Agents (<span id="agentCount">0</span>)</button>
     </nav>
     <div style="display:flex;gap:0.5rem;align-items:center;">
-      <button class="btn secondary" onclick="reloadPersonas()">Rescan Personas</button>
+      <button id="rescanBtn" class="btn secondary" onclick="reloadPersonas()">Rescan Personas</button>
     </div>
   </header>
 
@@ -487,10 +487,27 @@
     let activeTurnId = null;
     let currentAssistantPartId = null;
 
+    function getApiKey() {
+      const params = new URLSearchParams(location.search);
+      return params.get('token') || params.get('apiKey') || localStorage.getItem('ahp_api_key') || '';
+    }
+
+    function apiFetch(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      const apiKey = getApiKey();
+      if (apiKey && !headers['X-API-Key'] && !headers['Authorization']) {
+        headers['X-API-Key'] = apiKey;
+      }
+      return fetch(url, Object.assign({}, opts, { headers }));
+    }
+
     // Connect WebSocket
     function initClient() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${location.host}/ahp`;
+      const apiKey = getApiKey();
+      const wsUrl = apiKey
+        ? `${proto}//${location.host}/ahp?token=${encodeURIComponent(apiKey)}`
+        : `${proto}//${location.host}/ahp`;
       client = new AhpClient(wsUrl);
 
       client.onNotificationCallbacks.push((method, params) => {
@@ -512,6 +529,10 @@
         // Handle chat streaming actions
         if (currentChatUri && env.channel === currentChatUri) {
           handleChatAction(env.action);
+        }
+        // Handle root agents catalogue updates
+        if (env.channel === 'ahp-root://' && env.action && env.action.type === 'root/agentsChanged') {
+          renderAgents(env.action.agents || []);
         }
         // Handle automation catalogue updates
         if (env.channel === 'ahp-automations://') {
@@ -852,23 +873,45 @@
     }
 
     async function reloadPersonas() {
+      const btn = document.getElementById('rescanBtn');
+      const prevText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Rescanning...';
+      }
       try {
-        const res = await fetch('/api/v1/personas/reload', { method: 'POST' });
-        const data = await res.json();
-        // Root agents snapshot will be received or can be re-fetched
-        const snapRes = await client.call('subscribe', { channel: 'ahp-root://' });
-        if (snapRes.snapshot && snapRes.snapshot.state.agents) {
-          renderAgents(snapRes.snapshot.state.agents);
+        const res = await apiFetch('/api/v1/personas/reload', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        // Re-fetch root agents and automations snapshots
+        const rootSnap = await client.call('subscribe', { channel: 'ahp-root://' });
+        if (rootSnap.snapshot && rootSnap.snapshot.state.agents) {
+          renderAgents(rootSnap.snapshot.state.agents);
+        }
+        const autoSnap = await client.call('subscribe', { channel: 'ahp-automations://' });
+        if (autoSnap.snapshot && autoSnap.snapshot.state.entries) {
+          renderAutomations(autoSnap.snapshot.state.entries);
         }
       } catch (err) {
         console.error('Reload failed:', err);
+        alert('Failed to rescan personas: ' + (err.message || err));
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevText || 'Rescan Personas';
+        }
       }
     }
 
     async function loadWorkflowRuns() {
       try {
-        const res = await fetch('/api/v1/workflows/runs');
-        const data = await res.json();
+        const res = await apiFetch('/api/v1/workflows/runs');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
         const runs = data.runs || [];
         const container = document.getElementById('automationRunsList');
         if (!runs.length) {

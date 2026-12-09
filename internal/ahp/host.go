@@ -1,6 +1,7 @@
 package ahp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -80,7 +81,10 @@ func NewHost(
 		clients:        make(map[*ClientConn]bool),
 	}
 
-	h.SyncPersonasToRoot()
+	if personas != nil {
+		personas.OnChange(h.SyncPersonasToRoot)
+	}
+	h.syncPersonasToRoot(false)
 	return h
 }
 
@@ -143,9 +147,16 @@ func (h *Host) Unsubscribe(c *ClientConn, channelURI string) {
 
 // SyncPersonasToRoot updates the root state and automation catalogue from loaded personas.
 func (h *Host) SyncPersonasToRoot() {
+	h.syncPersonasToRoot(true)
+}
+
+func (h *Host) syncPersonasToRoot(broadcast bool) {
+	if h.personas == nil {
+		return
+	}
 	allPersonas := h.personas.List()
 	agents := make([]ahptypes.AgentInfo, 0, len(allPersonas))
-	automations := make([]ahptypes.AutomationEntry, 0)
+	automations := make([]ahptypes.AutomationEntry, 0, len(allPersonas))
 
 	for _, p := range allPersonas {
 		agents = append(agents, PersonaToAgentInfo(p))
@@ -155,13 +166,45 @@ func (h *Host) SyncPersonasToRoot() {
 	}
 
 	h.mu.Lock()
-	isInitial := len(h.rootState.Agents) == 0
+	agentsChanged := !jsonEqual(h.rootState.Agents, agents)
+
+	prevAutos := make(map[string]ahptypes.AutomationEntry, len(h.autoState.Entries))
+	for _, ent := range h.autoState.Entries {
+		prevAutos[ent.Resource] = ent
+	}
+
+	newAutoSet := make(map[string]bool, len(automations))
+	var upsertedAutos []ahptypes.AutomationEntry
+	for i := range automations {
+		newAutoSet[automations[i].Resource] = true
+		if prev, exists := prevAutos[automations[i].Resource]; exists {
+			automations[i].CreatedAt = prev.CreatedAt
+			if jsonEqual(prev.Definition, automations[i].Definition) {
+				automations[i].ModifiedAt = prev.ModifiedAt
+			} else {
+				upsertedAutos = append(upsertedAutos, automations[i])
+			}
+		} else {
+			upsertedAutos = append(upsertedAutos, automations[i])
+		}
+	}
+
+	var removedAutos []string
+	for resURI := range prevAutos {
+		if !newAutoSet[resURI] {
+			removedAutos = append(removedAutos, resURI)
+		}
+	}
+
 	h.rootState.Agents = agents
 	h.autoState.Entries = automations
 	h.mu.Unlock()
 
-	if !isInitial {
-		// Broadcast root/agentsChanged action to root subscribers
+	if !broadcast {
+		return
+	}
+
+	if agentsChanged {
 		h.BroadcastAction("ahp-root://", ahptypes.StateAction{
 			Value: &ahptypes.RootAgentsChangedAction{
 				Type:   ahptypes.ActionTypeRootAgentsChanged,
@@ -169,6 +212,33 @@ func (h *Host) SyncPersonasToRoot() {
 			},
 		}, nil)
 	}
+
+	for _, resURI := range removedAutos {
+		h.BroadcastAction("ahp-automations://", ahptypes.StateAction{
+			Value: &ahptypes.AutomationRemovedAction{
+				Type:     ahptypes.ActionTypeAutomationRemoved,
+				Resource: resURI,
+			},
+		}, nil)
+	}
+
+	for _, entry := range upsertedAutos {
+		h.BroadcastAction("ahp-automations://", ahptypes.StateAction{
+			Value: &ahptypes.AutomationSetAction{
+				Type:       ahptypes.ActionTypeAutomationSet,
+				Automation: entry,
+			},
+		}, nil)
+	}
+}
+
+func jsonEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
 }
 
 // BroadcastAction applies a state action to the authoritative channel state using the

@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/balazsgrill/ahomepserver/internal/config"
 	"github.com/balazsgrill/ahomepserver/internal/persona"
 	"github.com/balazsgrill/ahomepserver/internal/store"
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
 func TestEndUserSessionAndWorkflowIntegration(t *testing.T) {
@@ -318,6 +321,196 @@ func TestUIWithAPIKeyAndLiteralTokenKey(t *testing.T) {
 	}
 	if payload.Personas[0].LLM.TokenKey == "sk_gom_1234567890abcdef" {
 		t.Errorf("expected literal token_key to be masked in API response, got %s", payload.Personas[0].LLM.TokenKey)
+	}
+}
+
+func TestManualReloadReconcilesRootStateWhenScanUnchanged(t *testing.T) {
+	tmpDir := t.TempDir()
+	personasDir := filepath.Join(tmpDir, "personas")
+	pDir := filepath.Join(personasDir, "homebot")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := "id: homebot\nname: HomeBot\nllm:\n  endpoint: http://llm.internal/v1\n  model: test-model\nworkflows:\n  - name: daily\n    description: Daily check\n    prompt_template: Run daily check\n"
+	if err := os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("You are HomeBot."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr:   ":0",
+		DatabaseURL:  "memory://",
+		PersonasDir:  personasDir,
+		ScanInterval: time.Minute,
+		MaxAgentTurn: 5,
+	}
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(personasDir, 0, nil)
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	srv := New(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Simulate drifted/stale AHP root state while pMgr already holds the latest scan
+	srv.Host().BroadcastAction("ahp-root://", ahptypes.StateAction{
+		Value: &ahptypes.RootAgentsChangedAction{
+			Type:   ahptypes.ActionTypeRootAgentsChanged,
+			Agents: []ahptypes.AgentInfo{},
+		},
+	}, nil)
+
+	ctx := context.Background()
+	staleSnap, err := srv.Host().GetSnapshot(ctx, "ahp-root://")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staleSnap.State.Root.Agents) != 0 {
+		t.Fatalf("expected 0 agents in stale root snapshot, got %d", len(staleSnap.State.Root.Agents))
+	}
+
+	resp, err := http.Post(ts.URL+"/api/v1/personas/reload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on reload, got %d", resp.StatusCode)
+	}
+	var reloadResp struct {
+		Changed bool `json:"changed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reloadResp); err != nil {
+		t.Fatal(err)
+	}
+	if reloadResp.Changed {
+		t.Fatalf("expected changed=false when persona files were unchanged")
+	}
+
+	reconciledSnap, err := srv.Host().GetSnapshot(ctx, "ahp-root://")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reconciledSnap.State.Root.Agents) != 1 || reconciledSnap.State.Root.Agents[0].Provider != "homebot" {
+		t.Fatalf("expected homebot in reconciled root snapshot, got %+v", reconciledSnap.State.Root.Agents)
+	}
+}
+
+func TestUIRescanPersonasAuth(t *testing.T) {
+	tmpDir := t.TempDir()
+	personasDir := filepath.Join(tmpDir, "personas")
+	if err := os.MkdirAll(personasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr:   ":0",
+		DatabaseURL:  "memory://",
+		PersonasDir:  personasDir,
+		ScanInterval: time.Minute,
+		APIKey:       "super-secret-api-key",
+		MaxAgentTurn: 5,
+	}
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(personasDir, 0, nil)
+	_, _ = pMgr.Scan()
+
+	srv := New(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthenticated external POST /api/v1/personas/reload -> 401
+	resp, err := http.Post(ts.URL+"/api/v1/personas/reload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated POST reload, got %d", resp.StatusCode)
+	}
+
+	// 2. Cross-site POST with spoofed Origin -> 401
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/personas/reload", nil)
+	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for cross-site POST reload, got %d", resp.StatusCode)
+	}
+
+	// 3. Same-origin POST with Sec-Fetch-Site: same-origin -> 200
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/personas/reload", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Sec-Fetch-Site: same-origin POST reload, got %d", resp.StatusCode)
+	}
+
+	// 4. Plain-HTTP LAN browser POST with Origin matching Host (no Sec-Fetch-Site) -> 200
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/personas/reload", nil)
+	req.Header.Set("Origin", ts.URL)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin Origin POST reload, got %d", resp.StatusCode)
+	}
+
+	// 5. Same-origin GET /api/v1/workflows/runs with Referer -> 200
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workflows/runs", nil)
+	req.Header.Set("Referer", ts.URL+"/")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin Referer GET workflow runs, got %d", resp.StatusCode)
+	}
+
+	// 6. POST /api/v1/personas/reload with X-API-Key -> 200
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/personas/reload", nil)
+	req.Header.Set("X-API-Key", "super-secret-api-key")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for X-API-Key POST reload, got %d", resp.StatusCode)
+	}
+
+	// 7. Embedded HTML UI contains apiFetch, error handling in reloadPersonas, and root/agentsChanged handler
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for GET /, got %d", uiResp.StatusCode)
+	}
+	htmlBytes, err := io.ReadAll(uiResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, needle := range []string{"apiFetch", "!res.ok", "root/agentsChanged"} {
+		if !strings.Contains(html, needle) {
+			t.Errorf("expected embedded UI HTML to contain %q", needle)
+		}
 	}
 }
 
