@@ -55,6 +55,7 @@ personas/
 | `-max-turns` | `AHP_MAX_AGENT_TURNS` | `10` | Max tool-calling iterations per agent turn |
 | `-llm-timeout` | `AHP_LLM_TIMEOUT` | `90s` | HTTP timeout for each LLM API call (e.g. `90s`, `3600s`) |
 | `-max-tool-output-chars` | `AHP_MAX_TOOL_OUTPUT_CHARS` | `16000` | Maximum characters kept from each tool output (head + tail with truncation marker; `0` disables truncation) |
+| `-automation-concurrency` | `AHP_AUTOMATION_CONCURRENCY` | `1` | Maximum number of automation runs executing concurrently in the FIFO queue |
 
 ## Protocols & Endpoints
 
@@ -80,3 +81,5 @@ Connect via WebSocket to `ws://localhost:8080/ahp` (or `ws://localhost:8080/` wi
 - `GET /` — Embedded Web UI (AHP client)
 - `GET /healthz` — Health check, server sequence, and persona scan status
 - `POST /api/v1/personas/reload` — Trigger an immediate rescan of personas and broadcast `root/agentsChanged`
+- `GET /api/v1/workflows/queue` — Inspect currently running and pending FIFO automation queue items
+- `DELETE /api/v1/workflows/runs/{id}` — Cancel/remove a pending or running task from the queue, or delete a historical run

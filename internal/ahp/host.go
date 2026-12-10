@@ -48,6 +48,8 @@ type Host struct {
 	// Active subscriptions: channelURI -> set of *ClientConn
 	subscriptions map[string]map[*ClientConn]bool
 	clients       map[*ClientConn]bool
+
+	queue *automationQueue
 }
 
 // NewHost creates and initializes a new AHP Host.
@@ -85,6 +87,12 @@ func NewHost(
 		personas.OnChange(h.SyncPersonasToRoot)
 	}
 	h.syncPersonasToRoot(false)
+
+	concurrency := 1
+	if cfg != nil && cfg.AutomationConcurrency > 0 {
+		concurrency = cfg.AutomationConcurrency
+	}
+	h.queue = newAutomationQueue(h, concurrency)
 	return h
 }
 

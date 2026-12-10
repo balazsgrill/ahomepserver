@@ -313,6 +313,18 @@ func (s *PostgresStore) ListWorkflowRuns(ctx context.Context, personaID, status 
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) DeleteWorkflowRun(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM workflow_runs WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *PostgresStore) Close() error {
 	return s.db.Close()
 }

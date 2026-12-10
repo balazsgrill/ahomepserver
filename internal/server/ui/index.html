@@ -89,6 +89,15 @@
       background: var(--panel-alt);
       color: var(--text);
     }
+    .btn.danger {
+      background: rgba(239, 68, 68, 0.18);
+      color: #f87171;
+      border: 1px solid rgba(239, 68, 68, 0.35);
+    }
+    .btn.danger:hover {
+      background: var(--danger);
+      color: #fff;
+    }
     main {
       flex: 1;
       overflow: hidden;
@@ -319,6 +328,16 @@
           <pre id="curlPreview" style="white-space:pre-wrap;"></pre>
         </div>
         <div class="pane" style="flex:1;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;">
+            <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+              <h3 style="margin:0;">Automation Task Queue</h3>
+              <span id="queueSummaryBadge" class="badge">0 running · 0 queued · 1 worker</span>
+            </div>
+            <button class="btn secondary" style="padding:0.3rem 0.65rem;font-size:0.78rem;" onclick="refreshAutomationsView()">Refresh</button>
+          </div>
+          <div id="automationQueueList" style="display:flex;flex-direction:column;gap:0.65rem;"></div>
+
+          <hr style="border-color: var(--border); width: 100%; margin: 0.5rem 0;" />
           <h3 style="margin:0;">Automation Runs History</h3>
           <div id="automationRunsList" style="display:flex;flex-direction:column;gap:0.75rem;"></div>
         </div>
@@ -486,6 +505,7 @@
     let currentChatUri = null;
     let activeTurnId = null;
     let currentAssistantPartId = null;
+    let activeQueueIds = new Set();
 
     function getApiKey() {
       const params = new URLSearchParams(location.search);
@@ -522,6 +542,8 @@
           loadSessions();
         } else if (method === 'root/sessionSummaryChanged') {
           loadSessions();
+        } else if (method === 'automation/queueChanged') {
+          refreshAutomationsView();
         }
       });
 
@@ -554,7 +576,7 @@
       btn.classList.add('active');
       if (name === 'automations') {
         updateCurlPreview();
-        loadWorkflowRuns();
+        refreshAutomationsView();
       }
     }
 
@@ -653,7 +675,7 @@
           automation: uri,
           requestId: 'req-' + Math.random().toString(36).substring(2, 9)
         });
-        await loadWorkflowRuns();
+        await refreshAutomationsView();
       } catch (err) {
         alert('Failed to run automation: ' + (err.message || JSON.stringify(err)));
       }
@@ -905,6 +927,90 @@
       }
     }
 
+    async function refreshAutomationsView() {
+      await loadWorkflowQueue();
+      await loadWorkflowRuns();
+    }
+
+    async function loadWorkflowQueue() {
+      try {
+        const res = await apiFetch('/api/v1/workflows/queue');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        const concurrency = data.concurrency || 1;
+        const running = data.running || [];
+        const pending = data.pending || [];
+
+        activeQueueIds = new Set([...running.map(x => x.id), ...pending.map(x => x.id)]);
+
+        const summaryEl = document.getElementById('queueSummaryBadge');
+        if (summaryEl) {
+          summaryEl.textContent = `${running.length} running · ${pending.length} queued · ${concurrency} worker${concurrency === 1 ? '' : 's'}`;
+          summaryEl.className = `badge ${running.length > 0 ? 'warn' : (pending.length > 0 ? '' : 'ok')}`;
+        }
+
+        const container = document.getElementById('automationQueueList');
+        if (!container) return;
+        if (!running.length && !pending.length) {
+          container.innerHTML = `<div style="color:var(--muted);font-size:0.86rem;">Queue is idle (no running or pending tasks).</div>`;
+          return;
+        }
+
+        const renderQueueItem = (item, isRunning) => {
+          const posBadge = isRunning
+            ? `<span class="badge warn">running</span>`
+            : `<span class="badge">#${item.position}</span> <span class="badge">queued</span>`;
+          const timeLabel = isRunning
+            ? `Started: ${formatDateTime(item.started_at || item.created_at)}`
+            : `Queued: ${formatDateTime(item.created_at)}`;
+          const btnLabel = isRunning ? 'Cancel &amp; Remove' : 'Remove';
+          const sourceBadge = item.trigger_source ? `<span class="badge">${escapeHtml(item.trigger_source)}</span>` : '';
+          return `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                  ${posBadge}
+                  <b>${escapeHtml(item.workflow_name || 'automation')}</b>
+                  <span class="badge">${escapeHtml(item.persona_id)}</span>
+                  ${sourceBadge}
+                </div>
+                <button class="btn danger" style="padding:0.25rem 0.6rem;font-size:0.75rem;" onclick="removeWorkflowRun('${escapeHtml(item.id)}', '${isRunning ? 'running' : 'pending'}')">${btnLabel}</button>
+              </div>
+              <div style="font-size:0.76rem;color:var(--muted);">Run URI: <code>${escapeHtml(item.run_uri || ('ahp-automation-run:/' + item.id))}</code> | ${timeLabel}</div>
+              <div style="font-size:0.82rem;color:var(--muted);">Prompt: ${escapeHtml(item.prompt)}</div>
+            </div>
+          `;
+        };
+
+        container.innerHTML = [
+          ...running.map(item => renderQueueItem(item, true)),
+          ...pending.map(item => renderQueueItem(item, false)),
+        ].join('');
+      } catch (e) {
+        console.error('loadWorkflowQueue failed:', e);
+      }
+    }
+
+    async function removeWorkflowRun(id, status) {
+      if (!id) return;
+      if (status === 'running' && !confirm('Cancel this running automation task and remove it?')) {
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/v1/workflows/runs/' + encodeURIComponent(id), { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        await refreshAutomationsView();
+      } catch (err) {
+        console.error('Failed to remove workflow run:', err);
+        alert('Failed to remove task: ' + (err.message || err));
+      }
+    }
+
     async function loadWorkflowRuns() {
       try {
         const res = await apiFetch('/api/v1/workflows/runs');
@@ -912,14 +1018,14 @@
         if (!res.ok) {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
-        const runs = data.runs || [];
+        const runs = (data.runs || []).filter(r => !activeQueueIds.has(r.id));
         const container = document.getElementById('automationRunsList');
         if (!runs.length) {
-          container.innerHTML = `<div style="color:var(--muted);">No automation runs recorded yet.</div>`;
+          container.innerHTML = `<div style="color:var(--muted);">No completed or failed automation runs recorded yet.</div>`;
           return;
         }
         container.innerHTML = runs.map(r => {
-          const badgeClass = r.status === 'completed' ? 'ok' : (r.status === 'failed' ? 'err' : 'warn');
+          const badgeClass = r.status === 'completed' ? 'ok' : (r.status === 'failed' || r.status === 'cancelled' ? 'err' : 'warn');
           const execTime = formatDateTime(r.started_at || r.created_at);
           const dur = formatDuration(r.started_at || r.created_at, r.completed_at);
           const durBadge = dur ? ` <span class="badge">${dur}</span>` : '';
@@ -929,9 +1035,12 @@
           }).join('');
           return `
             <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
                 <div><b>${escapeHtml(r.workflow_name || 'automation')}</b> <span class="badge">${escapeHtml(r.persona_id)}</span>${durBadge}</div>
-                <span class="badge ${badgeClass}">${escapeHtml(r.status)}</span>
+                <div style="display:flex;align-items:center;gap:0.45rem;">
+                  <span class="badge ${badgeClass}">${escapeHtml(r.status)}</span>
+                  <button class="btn danger" style="padding:0.2rem 0.55rem;font-size:0.73rem;" onclick="removeWorkflowRun('${escapeHtml(r.id)}', '${escapeHtml(r.status)}')">Remove</button>
+                </div>
               </div>
               <div style="font-size:0.76rem;color:var(--muted);">Run URI: <code>ahp-automation-run:/${escapeHtml(r.id)}</code> | ${execTime}</div>
               <div style="font-size:0.82rem;color:var(--muted);">Prompt: ${escapeHtml(r.prompt)}</div>

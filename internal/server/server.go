@@ -1,14 +1,11 @@
 package server
 
 import (
-	"bytes"
-	"context"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -97,8 +94,10 @@ func (s *Server) registerRoutes() {
 
 	// Automated Workflows (triggered by external servers)
 	s.mux.HandleFunc("POST /api/v1/workflows/trigger", s.handleTriggerWorkflow)
+	s.mux.HandleFunc("GET /api/v1/workflows/queue", s.handleGetWorkflowQueue)
 	s.mux.HandleFunc("GET /api/v1/workflows/runs", s.handleListWorkflowRuns)
 	s.mux.HandleFunc("GET /api/v1/workflows/runs/{id}", s.handleGetWorkflowRun)
+	s.mux.HandleFunc("DELETE /api/v1/workflows/runs/{id}", s.handleDeleteWorkflowRun)
 
 	// Root endpoint: upgrades to AHP WebSocket if requested, or serves embedded Web UI
 	sub, err := fs.Sub(uiFS, "ui")
@@ -488,76 +487,39 @@ func (s *Server) handleTriggerWorkflow(w http.ResponseWriter, r *http.Request) {
 		Status:        "pending",
 		CreatedAt:     now,
 	}
-	if err := s.store.CreateWorkflowRun(r.Context(), run); err != nil {
+
+	resultRun, err := s.host.EnqueueWorkflowRun(r.Context(), p, run, req.Async)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-
 	if req.Async {
-		go s.executeWorkflowRun(context.Background(), p, run)
-		writeJSON(w, http.StatusAccepted, run)
+		writeJSON(w, http.StatusAccepted, resultRun)
 		return
 	}
-
-	s.executeWorkflowRun(r.Context(), p, run)
-	writeJSON(w, http.StatusOK, run)
+	writeJSON(w, http.StatusOK, resultRun)
 }
 
-func (s *Server) executeWorkflowRun(ctx context.Context, p *persona.Persona, run *store.WorkflowRun) {
-	started := time.Now().UTC()
-	run.Status = "running"
-	run.StartedAt = &started
-	_ = s.store.UpdateWorkflowRun(ctx, run)
+func (s *Server) handleGetWorkflowQueue(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.host.AutomationQueueSnapshot())
+}
 
-	history := []store.Message{
-		{
-			ID:        uuid.NewString(),
-			SessionID: run.ID,
-			Role:      "user",
-			Content:   run.Prompt,
-			CreatedAt: started,
-		},
+func (s *Server) handleDeleteWorkflowRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	removedFrom, err := s.host.RemoveAutomationRun(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "workflow run not found"})
+		return
 	}
-
-	_, reply, err := s.runner.RunTurn(ctx, p, run.ID, history, func(ev agent.Event) {
-		if ev.Type == "tool_call" || ev.Type == "tool_result" || ev.Type == "error" {
-			run.Steps = append(run.Steps, store.WorkflowStep{
-				Timestamp: ev.Timestamp,
-				Type:      ev.Type,
-				Name:      ev.Name,
-				Input:     ev.Input,
-				Output:    ev.Output,
-			})
-			_ = s.store.UpdateWorkflowRun(ctx, run)
-		}
-	})
-
-	finished := time.Now().UTC()
-	run.CompletedAt = &finished
 	if err != nil {
-		run.Status = "failed"
-		run.Error = err.Error()
-	} else {
-		run.Status = "completed"
-		run.Output = reply
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
-	if updateErr := s.store.UpdateWorkflowRun(ctx, run); updateErr != nil {
-		slog.Warn("failed to update workflow run", "id", run.ID, "err", updateErr)
-	}
-
-	// Send webhook callback if configured
-	if run.WebhookURL != "" {
-		b, _ := json.Marshal(run)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, run.WebhookURL, bytes.NewReader(b))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			client := &http.Client{Timeout: 15 * time.Second}
-			resp, err := client.Do(req)
-			if err == nil {
-				resp.Body.Close()
-			}
-		}
-	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":       "removed",
+		"id":           id,
+		"removed_from": removedFrom,
+	})
 }
 
 func (s *Server) handleListWorkflowRuns(w http.ResponseWriter, r *http.Request) {

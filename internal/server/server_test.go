@@ -514,4 +514,216 @@ func TestUIRescanPersonasAuth(t *testing.T) {
 	}
 }
 
+func TestWorkflowQueueAndDeleteEndpoints(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		prompt := req.Messages[len(req.Messages)-1].Content
+
+		if strings.Contains(prompt, "block-first") {
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "ok: " + prompt,
+					},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	tmpDir := t.TempDir()
+	personasDir := filepath.Join(tmpDir, "personas")
+	pDir := filepath.Join(personasDir, "qbot")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := "id: qbot\nname: Queue Bot\nllm:\n  endpoint: " + llmSrv.URL + "\n  model: test-model\n"
+	if err := os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("You are QBot."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr:            ":0",
+		DatabaseURL:           "memory://",
+		PersonasDir:           personasDir,
+		ScanInterval:          time.Minute,
+		APIKey:                "queue-api-key",
+		MaxAgentTurn:          5,
+		AutomationConcurrency: 1,
+	}
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(personasDir, 0, nil)
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	srv := New(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+	t.Cleanup(srv.Host().Close)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated queue request -> 401
+	unauthResp, err := http.Get(ts.URL + "/api/v1/workflows/queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated queue request, got %d", unauthResp.StatusCode)
+	}
+
+	doJSON := func(method, path string, body string, headers map[string]string) *http.Response {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, bodyReader)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
+	}
+
+	apiHdr := map[string]string{"X-API-Key": "queue-api-key"}
+	uiHdr := map[string]string{"Sec-Fetch-Site": "same-origin"}
+
+	// Trigger 2 async runs: first blocks, second sits in pending queue
+	r1 := doJSON(http.MethodPost, "/api/v1/workflows/trigger", `{"persona_id":"qbot","workflow_name":"wf1","prompt":"block-first","async":true}`, apiHdr)
+	if r1.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for trigger 1, got %d", r1.StatusCode)
+	}
+	var run1 store.WorkflowRun
+	_ = json.NewDecoder(r1.Body).Decode(&run1)
+	r1.Body.Close()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first workflow to start")
+	}
+
+	r2 := doJSON(http.MethodPost, "/api/v1/workflows/trigger", `{"persona_id":"qbot","workflow_name":"wf2","prompt":"queued-second","async":true}`, apiHdr)
+	if r2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for trigger 2, got %d", r2.StatusCode)
+	}
+	var run2 store.WorkflowRun
+	_ = json.NewDecoder(r2.Body).Decode(&run2)
+	r2.Body.Close()
+
+	// Inspect queue via same-origin UI header
+	qResp := doJSON(http.MethodGet, "/api/v1/workflows/queue", "", uiHdr)
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for GET /api/v1/workflows/queue, got %d", qResp.StatusCode)
+	}
+	var qSnap struct {
+		Concurrency int `json:"concurrency"`
+		Running     []struct {
+			ID string `json:"id"`
+		} `json:"running"`
+		Pending []struct {
+			ID       string `json:"id"`
+			Position int    `json:"position"`
+		} `json:"pending"`
+	}
+	if err := json.NewDecoder(qResp.Body).Decode(&qSnap); err != nil {
+		t.Fatal(err)
+	}
+	qResp.Body.Close()
+
+	if qSnap.Concurrency != 1 || len(qSnap.Running) != 1 || qSnap.Running[0].ID != run1.ID {
+		t.Fatalf("unexpected running queue snapshot: %+v", qSnap)
+	}
+	if len(qSnap.Pending) != 1 || qSnap.Pending[0].ID != run2.ID || qSnap.Pending[0].Position != 1 {
+		t.Fatalf("unexpected pending queue snapshot: %+v", qSnap)
+	}
+
+	// Remove pending run2 via DELETE
+	delPending := doJSON(http.MethodDelete, "/api/v1/workflows/runs/"+run2.ID, "", uiHdr)
+	if delPending.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting pending run, got %d", delPending.StatusCode)
+	}
+	var delBody struct {
+		RemovedFrom string `json:"removed_from"`
+	}
+	_ = json.NewDecoder(delPending.Body).Decode(&delBody)
+	delPending.Body.Close()
+	if delBody.RemovedFrom != "pending" {
+		t.Fatalf("expected removed_from=pending, got %q", delBody.RemovedFrom)
+	}
+
+	// Release first run and wait for completion, then delete from history
+	close(releaseFirst)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		getResp := doJSON(http.MethodGet, "/api/v1/workflows/runs/"+run1.ID, "", apiHdr)
+		var cur store.WorkflowRun
+		_ = json.NewDecoder(getResp.Body).Decode(&cur)
+		getResp.Body.Close()
+		if cur.Status == "completed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	delHist := doJSON(http.MethodDelete, "/api/v1/workflows/runs/"+run1.ID, "", apiHdr)
+	if delHist.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting history run, got %d", delHist.StatusCode)
+	}
+	delHist.Body.Close()
+
+	// Deleting unknown ID returns 404
+	delMissing := doJSON(http.MethodDelete, "/api/v1/workflows/runs/does-not-exist", "", apiHdr)
+	delMissing.Body.Close()
+	if delMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing run, got %d", delMissing.StatusCode)
+	}
+
+	// Embedded UI HTML includes Automation Task Queue elements and handlers
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uiResp.Body.Close()
+	htmlBytes, err := io.ReadAll(uiResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, needle := range []string{"automationQueueList", "/api/v1/workflows/queue", "removeWorkflowRun", "automation/queueChanged"} {
+		if !strings.Contains(html, needle) {
+			t.Errorf("expected embedded UI HTML to contain %q", needle)
+		}
+	}
+}
+
 

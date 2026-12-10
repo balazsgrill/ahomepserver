@@ -142,6 +142,16 @@ func (m *MemoryStore) ListWorkflowRuns(_ context.Context, personaID, status stri
 	return out, nil
 }
 
+func (m *MemoryStore) DeleteWorkflowRun(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.runs[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.runs, id)
+	return nil
+}
+
 func (m *MemoryStore) Close() error {
 	return nil
 }

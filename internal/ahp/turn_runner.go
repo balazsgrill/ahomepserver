@@ -1,12 +1,9 @@
 package ahp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -249,7 +246,7 @@ func (h *Host) TriggerAutomation(
 		prompt = fmt.Sprintf("%s\n\nIncoming Trigger Payload:\n```json\n%s\n```", strings.TrimSpace(prompt), string(payloadJSON))
 	}
 
-	// Create and persist store.WorkflowRun
+	// Create and persist store.WorkflowRun in pending state
 	stRun := &store.WorkflowRun{
 		ID:            runID,
 		PersonaID:     p.ID,
@@ -257,11 +254,12 @@ func (h *Host) TriggerAutomation(
 		TriggerSource: triggerSource,
 		InputPayload:  inputPayload,
 		Prompt:        prompt,
-		Status:        "running",
+		Status:        "pending",
 		CreatedAt:     now,
-		StartedAt:     &now,
 	}
-	_ = h.store.CreateWorkflowRun(ctx, stRun)
+	if err := h.store.CreateWorkflowRun(ctx, stRun); err != nil {
+		return "", err
+	}
 
 	// Create in-memory AutomationRunState
 	runState := &ahptypes.AutomationRunState{
@@ -273,138 +271,51 @@ func (h *Host) TriggerAutomation(
 			},
 		},
 		Lifecycle: ahptypes.AutomationRunLifecycle{
-			Value: &ahptypes.AutomationRunningRunLifecycle{
-				Status:    ahptypes.AutomationRunStatusRunning,
+			Value: &ahptypes.AutomationPendingRunLifecycle{
+				Status:    ahptypes.AutomationRunStatusPending,
 				CreatedAt: nowStr,
-				StartedAt: nowStr,
 			},
 		},
 		Sessions: []string{},
 	}
 
+	var entryCopy *ahptypes.AutomationEntry
 	h.mu.Lock()
 	h.automationRuns[runURI] = runState
-	// Add summary to targetEntry.Runs
 	summary := ahptypes.AutomationRunSummary{
 		Resource:   runURI,
 		Automation: automationURI,
 		Origin:     runState.Origin,
 		Lifecycle:  runState.Lifecycle,
 	}
-	targetEntry.Runs = append([]ahptypes.AutomationRunSummary{summary}, targetEntry.Runs...)
+	for i := range h.autoState.Entries {
+		if h.autoState.Entries[i].Resource == automationURI {
+			h.autoState.Entries[i].Runs = append([]ahptypes.AutomationRunSummary{summary}, h.autoState.Entries[i].Runs...)
+			cp := h.autoState.Entries[i]
+			cp.Runs = append([]ahptypes.AutomationRunSummary(nil), h.autoState.Entries[i].Runs...)
+			entryCopy = &cp
+			break
+		}
+	}
 	h.mu.Unlock()
 
-	// Broadcast automation/set on catalogue
-	h.BroadcastAction("ahp-automations://", ahptypes.StateAction{
-		Value: &ahptypes.AutomationSetAction{
-			Type:       ahptypes.ActionTypeAutomationSet,
-			Automation: *targetEntry,
-		},
-	}, nil)
-
-	// Execute workflow run asynchronously
-	go func() {
-		runCtx := context.Background()
-		var steps []store.WorkflowStep
-
-		onEvent := func(ev agent.Event) {
-			stType := "llm_call"
-			switch ev.Type {
-			case "tool_call":
-				stType = "tool_call"
-			case "tool_result":
-				stType = "tool_result"
-			case "error":
-				stType = "error"
-			}
-			steps = append(steps, store.WorkflowStep{
-				Timestamp: time.Now().UTC(),
-				Type:      stType,
-				Name:      ev.Name,
-				Input:     ev.Input,
-				Output:    ev.Output,
-			})
-		}
-
-		sessionID := fmt.Sprintf("auto-%s", runID)
-		history := []store.Message{
-			{
-				ID:        uuid.NewString(),
-				SessionID: sessionID,
-				Role:      "user",
-				Content:   prompt,
-				CreatedAt: time.Now().UTC(),
+	if entryCopy != nil {
+		// Broadcast automation/set on catalogue
+		h.BroadcastAction("ahp-automations://", ahptypes.StateAction{
+			Value: &ahptypes.AutomationSetAction{
+				Type:       ahptypes.ActionTypeAutomationSet,
+				Automation: *entryCopy,
 			},
-		}
+		}, nil)
+	}
 
-		_, output, err := h.runner.RunTurn(runCtx, p, sessionID, history, onEvent)
-		completedAt := time.Now().UTC()
-		completedAtStr := completedAt.Format(time.RFC3339)
+	if _, err := h.queue.enqueue(p, stRun, automationURI, runURI); err != nil {
+		return "", err
+	}
 
-		stRun.CompletedAt = &completedAt
-		stRun.Steps = steps
-
-		if err != nil {
-			stRun.Status = "failed"
-			stRun.Error = err.Error()
-			_ = h.store.UpdateWorkflowRun(runCtx, stRun)
-
-			h.BroadcastAction(runURI, ahptypes.StateAction{
-				Value: &ahptypes.AutomationRunLifecycleChangedAction{
-					Type: ahptypes.ActionTypeAutomationRunLifecycleChanged,
-					Lifecycle: ahptypes.AutomationRunLifecycle{
-						Value: &ahptypes.AutomationFailedRunLifecycle{
-							Status:      ahptypes.AutomationRunStatusFailed,
-							CreatedAt:   nowStr,
-							StartedAt:   &nowStr,
-							CompletedAt: completedAtStr,
-							Error: ahptypes.ErrorInfo{
-								Message: err.Error(),
-							},
-						},
-					},
-				},
-			}, nil)
-		} else {
-			stRun.Status = "completed"
-			stRun.Output = output
-			_ = h.store.UpdateWorkflowRun(runCtx, stRun)
-
-			h.BroadcastAction(runURI, ahptypes.StateAction{
-				Value: &ahptypes.AutomationRunLifecycleChangedAction{
-					Type: ahptypes.ActionTypeAutomationRunLifecycleChanged,
-					Lifecycle: ahptypes.AutomationRunLifecycle{
-						Value: &ahptypes.AutomationCompletedRunLifecycle{
-							Status:      ahptypes.AutomationRunStatusCompleted,
-							CreatedAt:   nowStr,
-							StartedAt:   nowStr,
-							CompletedAt: completedAtStr,
-						},
-					},
-				},
-			}, nil)
-
-			// Webhook callback if requested
-			if stRun.WebhookURL != "" {
-				go func(webhookURL, resOutput string) {
-					body, _ := json.Marshal(map[string]any{
-						"run_id":   runID,
-						"status":   "completed",
-						"output":   resOutput,
-						"finished": completedAtStr,
-					})
-					req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, webhookURL, bytes.NewReader(body))
-					req.Header.Set("Content-Type", "application/json")
-					resp, postErr := http.DefaultClient.Do(req)
-					if postErr != nil {
-						slog.Warn("failed to deliver workflow webhook", "url", webhookURL, "err", postErr)
-					} else {
-						_ = resp.Body.Close()
-					}
-				}(stRun.WebhookURL, output)
-			}
-		}
-	}()
+	h.BroadcastNotification("ahp-automations://", "automation/queueChanged", map[string]any{
+		"channel": "ahp-automations://",
+	})
 
 	return runURI, nil
 }

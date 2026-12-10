@@ -21,10 +21,11 @@ type Config struct {
 	PersonasGitTokenKey string
 	ScanInterval        time.Duration
 	TokensFile          string
-	APIKey              string
-	MaxAgentTurn        int
-	LLMTimeout          time.Duration
-	MaxToolOutputChars  int
+	APIKey                string
+	MaxAgentTurn          int
+	LLMTimeout            time.Duration
+	MaxToolOutputChars    int
+	AutomationConcurrency int
 }
 
 // Load parses command-line flags and environment variables into Config.
@@ -44,6 +45,7 @@ func Load() *Config {
 	flag.IntVar(&cfg.MaxAgentTurn, "max-turns", getIntEnv("AHP_MAX_AGENT_TURNS", 10), "Maximum tool-calling iterations per agent turn")
 	flag.DurationVar(&cfg.LLMTimeout, "llm-timeout", getDurationEnv("AHP_LLM_TIMEOUT", 90*time.Second), "HTTP timeout for each LLM API call (e.g. 90s, 3600s)")
 	flag.IntVar(&cfg.MaxToolOutputChars, "max-tool-output-chars", getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", 16000), "Maximum characters kept from each tool output (0 disables truncation)")
+	flag.IntVar(&cfg.AutomationConcurrency, "automation-concurrency", getIntEnv("AHP_AUTOMATION_CONCURRENCY", 1), "Maximum number of automation runs executing concurrently")
 	flag.Parse()
 
 	return cfg

@@ -68,6 +68,7 @@ func main() {
 	runner := agent.NewRunner(tokens, cfg.MaxAgentTurn, cfg.LLMTimeout)
 	runner.SetMaxToolOutputChars(cfg.MaxToolOutputChars)
 	srv := server.New(cfg, tokens, personaMgr, st, runner)
+	defer srv.Host().Close()
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -82,6 +83,7 @@ func main() {
 			"scan_interval", cfg.ScanInterval.String(),
 			"llm_timeout", cfg.LLMTimeout.String(),
 			"max_tool_output_chars", cfg.MaxToolOutputChars,
+			"automation_concurrency", cfg.AutomationConcurrency,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("HTTP server error", "err", err)

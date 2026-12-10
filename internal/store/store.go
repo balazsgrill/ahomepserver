@@ -79,6 +79,7 @@ type Store interface {
 	UpdateWorkflowRun(ctx context.Context, run *WorkflowRun) error
 	GetWorkflowRun(ctx context.Context, id string) (*WorkflowRun, error)
 	ListWorkflowRuns(ctx context.Context, personaID, status string, limit int) ([]WorkflowRun, error)
+	DeleteWorkflowRun(ctx context.Context, id string) error
 
 	Close() error
 }
