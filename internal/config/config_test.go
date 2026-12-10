@@ -27,3 +27,32 @@ func TestGetDurationEnvForLLMTimeout(t *testing.T) {
 	}
 }
 
+func TestGetNonNegativeIntEnvForMaxToolOutput(t *testing.T) {
+	const fallback = 16000
+
+	t.Setenv("AHP_MAX_TOOL_OUTPUT_CHARS", "")
+	if got := getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", fallback); got != fallback {
+		t.Fatalf("expected fallback %d when unset, got %d", fallback, got)
+	}
+
+	t.Setenv("AHP_MAX_TOOL_OUTPUT_CHARS", "8000")
+	if got := getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", fallback); got != 8000 {
+		t.Fatalf("expected 8000, got %d", got)
+	}
+
+	t.Setenv("AHP_MAX_TOOL_OUTPUT_CHARS", "0")
+	if got := getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", fallback); got != 0 {
+		t.Fatalf("expected 0 when explicitly set to 0, got %d", got)
+	}
+
+	t.Setenv("AHP_MAX_TOOL_OUTPUT_CHARS", "-10")
+	if got := getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", fallback); got != fallback {
+		t.Fatalf("expected fallback %d for negative value, got %d", fallback, got)
+	}
+
+	t.Setenv("AHP_MAX_TOOL_OUTPUT_CHARS", "abc")
+	if got := getNonNegativeIntEnv("AHP_MAX_TOOL_OUTPUT_CHARS", fallback); got != fallback {
+		t.Fatalf("expected fallback %d for non-numeric value, got %d", fallback, got)
+	}
+}
+

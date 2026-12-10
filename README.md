@@ -54,6 +54,7 @@ personas/
 | `-api-key` | `AHP_API_KEY` | *(empty)* | Optional API key (`X-API-Key`, `Authorization: Bearer`, or `?token=`) |
 | `-max-turns` | `AHP_MAX_AGENT_TURNS` | `10` | Max tool-calling iterations per agent turn |
 | `-llm-timeout` | `AHP_LLM_TIMEOUT` | `90s` | HTTP timeout for each LLM API call (e.g. `90s`, `3600s`) |
+| `-max-tool-output-chars` | `AHP_MAX_TOOL_OUTPUT_CHARS` | `16000` | Maximum characters kept from each tool output (head + tail with truncation marker; `0` disables truncation) |
 
 ## Protocols & Endpoints
 

@@ -66,6 +66,7 @@ func main() {
 	}
 
 	runner := agent.NewRunner(tokens, cfg.MaxAgentTurn, cfg.LLMTimeout)
+	runner.SetMaxToolOutputChars(cfg.MaxToolOutputChars)
 	srv := server.New(cfg, tokens, personaMgr, st, runner)
 
 	httpServer := &http.Server{
@@ -80,6 +81,7 @@ func main() {
 			"personas_dir", cfg.PersonasDir,
 			"scan_interval", cfg.ScanInterval.String(),
 			"llm_timeout", cfg.LLMTimeout.String(),
+			"max_tool_output_chars", cfg.MaxToolOutputChars,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("HTTP server error", "err", err)

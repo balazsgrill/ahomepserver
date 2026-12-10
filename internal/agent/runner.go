@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/balazsgrill/ahomepserver/internal/config"
 	"github.com/balazsgrill/ahomepserver/internal/mcp"
@@ -35,12 +36,16 @@ type EventCallback func(ev Event)
 // DefaultLLMTimeout is the default HTTP timeout for each LLM API call.
 const DefaultLLMTimeout = 90 * time.Second
 
+// DefaultMaxToolOutputChars is the default character cap applied to each tool output.
+const DefaultMaxToolOutputChars = 16000
+
 // Runner executes multi-step LLM + MCP tool loops for a Persona.
 type Runner struct {
-	tokens     *config.TokenResolver
-	httpClient *http.Client
-	maxTurns   int
-	llmTimeout time.Duration
+	tokens             *config.TokenResolver
+	httpClient         *http.Client
+	maxTurns           int
+	llmTimeout         time.Duration
+	maxToolOutputChars int
 }
 
 // NewRunner creates a new agent Runner.
@@ -53,16 +58,27 @@ func NewRunner(tokens *config.TokenResolver, maxTurns int, llmTimeout ...time.Du
 		timeout = llmTimeout[0]
 	}
 	return &Runner{
-		tokens:     tokens,
-		httpClient: &http.Client{},
-		maxTurns:   maxTurns,
-		llmTimeout: timeout,
+		tokens:             tokens,
+		httpClient:         &http.Client{},
+		maxTurns:           maxTurns,
+		llmTimeout:         timeout,
+		maxToolOutputChars: DefaultMaxToolOutputChars,
 	}
 }
 
 // LLMTimeout returns the configured per-LLM-call HTTP timeout.
 func (r *Runner) LLMTimeout() time.Duration {
 	return r.llmTimeout
+}
+
+// SetMaxToolOutputChars sets the per-tool-output character cap (<= 0 disables truncation).
+func (r *Runner) SetMaxToolOutputChars(n int) {
+	r.maxToolOutputChars = n
+}
+
+// MaxToolOutputChars returns the configured per-tool-output character cap.
+func (r *Runner) MaxToolOutputChars() int {
+	return r.maxToolOutputChars
 }
 
 type openAITool struct {
@@ -106,8 +122,9 @@ type chatCompletionResponse struct {
 }
 
 type mcpBinding struct {
-	client   *mcp.Client
-	toolName string
+	client         *mcp.Client
+	toolName       string
+	maxOutputChars int
 }
 
 // RunTurn executes a full agent turn (including MCP tool calls) given the conversation history.
@@ -173,15 +190,14 @@ func (r *Runner) RunTurn(
 				continue
 			}
 			qName := t.QualifiedName()
-			mcpBindings[qName] = mcpBinding{
-				client:   client,
-				toolName: t.Name,
+			binding := mcpBinding{
+				client:         client,
+				toolName:       t.Name,
+				maxOutputChars: srvCfg.MaxOutputChars,
 			}
+			mcpBindings[qName] = binding
 			if _, exists := mcpBindings[t.Name]; !exists {
-				mcpBindings[t.Name] = mcpBinding{
-					client:   client,
-					toolName: t.Name,
-				}
+				mcpBindings[t.Name] = binding
 			}
 			tools = append(tools, openAITool{
 				Type: "function",
@@ -300,6 +316,20 @@ func (r *Runner) RunTurn(
 				toolOutput = fmt.Sprintf("Error executing tool %s: %v", fnName, toolErr)
 			}
 
+			limit := r.maxToolOutputChars
+			if b, ok := mcpBindings[fnName]; ok && b.maxOutputChars > 0 {
+				limit = b.maxOutputChars
+			}
+			if capped, truncated := truncateToolOutput(toolOutput, limit); truncated {
+				slog.Warn("truncated oversized tool output",
+					"persona", p.ID,
+					"tool", fnName,
+					"original_chars", utf8.RuneCountInString(toolOutput),
+					"capped_chars", utf8.RuneCountInString(capped),
+				)
+				toolOutput = capped
+			}
+
 			emit(Event{
 				Type:   "tool_result",
 				Name:   fnName,
@@ -357,6 +387,28 @@ func (r *Runner) executeTool(
 		return "", fmt.Errorf("unknown tool %q", fnName)
 	}
 	return binding.client.CallTool(ctx, binding.toolName, args)
+}
+
+func truncateToolOutput(s string, maxChars int) (string, bool) {
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s, false
+	}
+	runes := []rune(s)
+	total := len(runes)
+	if total <= maxChars {
+		return s, false
+	}
+	sampleMarker := fmt.Sprintf("\n\n... [truncated %d characters of %d total] ...\n\n", total, total)
+	markerLen := utf8.RuneCountInString(sampleMarker)
+	if maxChars <= markerLen+2 {
+		return string(runes[:maxChars]), true
+	}
+	budget := maxChars - markerLen
+	headLen := budget / 2
+	tailLen := budget - headLen
+	omitted := total - headLen - tailLen
+	marker := fmt.Sprintf("\n\n... [truncated %d characters of %d total] ...\n\n", omitted, total)
+	return string(runes[:headLen]) + marker + string(runes[total-tailLen:]), true
 }
 
 func (r *Runner) callLLM(

@@ -33,8 +33,9 @@ type MCPServerConfig struct {
 	TokenKey   string                       `yaml:"token_key,omitempty" json:"token_key,omitempty"`
 	Headers    map[string]string            `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Tools      []string                     `yaml:"tools,omitempty" json:"tools,omitempty"`
-	Prompts    []string                     `yaml:"prompts,omitempty" json:"prompts,omitempty"`
-	PromptArgs map[string]map[string]string `yaml:"prompt_args,omitempty" json:"prompt_args,omitempty"`
+	Prompts        []string                     `yaml:"prompts,omitempty" json:"prompts,omitempty"`
+	PromptArgs     map[string]map[string]string `yaml:"prompt_args,omitempty" json:"prompt_args,omitempty"`
+	MaxOutputChars int                          `yaml:"max_output_chars,omitempty" json:"max_output_chars,omitempty"`
 }
 
 // AllowsTool returns true if the MCPServerConfig has no tool filter or if toolName matches an entry (exact or prefix*).
