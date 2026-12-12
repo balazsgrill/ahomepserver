@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/balazsgrill/ahomepserver/internal/agent"
 	"github.com/balazsgrill/ahomepserver/internal/config"
@@ -46,8 +47,9 @@ type Host struct {
 	chatToSession map[string]string
 
 	// Active subscriptions: channelURI -> set of *ClientConn
-	subscriptions map[string]map[*ClientConn]bool
-	clients       map[*ClientConn]bool
+	subscriptions     map[string]map[*ClientConn]bool
+	clients           map[*ClientConn]bool
+	activeTurnCancels map[string]context.CancelFunc
 
 	queue *automationQueue
 }
@@ -78,9 +80,10 @@ func NewHost(
 		sessions:       make(map[string]*ahptypes.SessionState),
 		chats:          make(map[string]*ahptypes.ChatState),
 		automationRuns: make(map[string]*ahptypes.AutomationRunState),
-		chatToSession:  make(map[string]string),
-		subscriptions:  make(map[string]map[*ClientConn]bool),
-		clients:        make(map[*ClientConn]bool),
+		chatToSession:     make(map[string]string),
+		subscriptions:     make(map[string]map[*ClientConn]bool),
+		clients:           make(map[*ClientConn]bool),
+		activeTurnCancels: make(map[string]context.CancelFunc),
 	}
 
 	if personas != nil {
@@ -249,10 +252,26 @@ func jsonEqual(a, b any) bool {
 	return bytes.Equal(ab, bb)
 }
 
+func cloneStateAction(action ahptypes.StateAction) ahptypes.StateAction {
+	b, err := json.Marshal(action)
+	if err != nil {
+		return action
+	}
+	var cloned ahptypes.StateAction
+	if err := json.Unmarshal(b, &cloned); err != nil {
+		return action
+	}
+	return cloned
+}
+
 // BroadcastAction applies a state action to the authoritative channel state using the
 // standard pure reducer, logs it to the replay buffer with a monotonic serverSeq, and sends
 // an action notification to every client subscribed to the target channel.
 func (h *Host) BroadcastAction(channelURI string, action ahptypes.StateAction, origin *ahptypes.ActionOrigin) int64 {
+	// Clone before running the reducer so in-memory mutations (e.g. chat/delta appending to
+	// a MarkdownResponsePart) never mutate action payloads stored in the replay buffer.
+	reducerAction := cloneStateAction(action)
+
 	h.mu.Lock()
 	h.serverSeq++
 	seq := h.serverSeq
@@ -260,20 +279,20 @@ func (h *Host) BroadcastAction(channelURI string, action ahptypes.StateAction, o
 	// 1. Apply pure reducer according to channel scheme
 	switch {
 	case channelURI == "ahp-root://":
-		ahp.ApplyActionToRoot(h.rootState, action)
+		ahp.ApplyActionToRoot(h.rootState, reducerAction)
 	case channelURI == "ahp-automations://":
-		ahp.ApplyActionToAutomation(h.autoState, action)
+		ahp.ApplyActionToAutomation(h.autoState, reducerAction)
 	case strings.HasPrefix(channelURI, "ahp-session:/"):
 		if s, ok := h.sessions[channelURI]; ok {
-			ahp.ApplyActionToSession(s, action)
+			ahp.ApplyActionToSession(s, reducerAction)
 		}
 	case strings.HasPrefix(channelURI, "ahp-chat:/"):
 		if c, ok := h.chats[channelURI]; ok {
-			ahp.ApplyActionToChat(c, action)
+			ahp.ApplyActionToChat(c, reducerAction)
 		}
 	case strings.HasPrefix(channelURI, "ahp-automation-run:/"):
 		if r, ok := h.automationRuns[channelURI]; ok {
-			ahp.ApplyActionToAutomationRun(r, action)
+			ahp.ApplyActionToAutomationRun(r, reducerAction)
 		}
 	}
 
@@ -447,33 +466,122 @@ func (h *Host) hydrateSession(s *store.Session) *ahptypes.SessionState {
 	sessionURI := fmt.Sprintf("ahp-session:/%s", s.ID)
 	defaultChatURI := fmt.Sprintf("ahp-chat:/%s", s.ID)
 
+	updated := s.UpdatedAt
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	updatedStr := updated.UTC().Format(time.RFC3339)
+
 	turns := MessagesToTurns(s.Messages)
 
 	chatState := &ahptypes.ChatState{
-		Resource: defaultChatURI,
-		Title:    s.Title,
-		Status:   ahptypes.SessionStatusIdle,
-		Turns:    turns,
+		Resource:   defaultChatURI,
+		Title:      s.Title,
+		Status:     ahptypes.SessionStatusIdle,
+		ModifiedAt: updatedStr,
+		Turns:      turns,
 	}
 	h.chats[defaultChatURI] = chatState
 	h.chatToSession[defaultChatURI] = sessionURI
 
 	sessState := &ahptypes.SessionState{
-		Provider:  s.PersonaID,
-		Title:     s.Title,
-		Status:    ahptypes.SessionStatusIdle,
-		Lifecycle: ahptypes.SessionLifecycleReady,
+		Provider:      s.PersonaID,
+		Title:         s.Title,
+		Status:        ahptypes.SessionStatusIdle,
+		Lifecycle:     ahptypes.SessionLifecycleReady,
+		ActiveClients: []ahptypes.SessionActiveClient{},
 		Chats: []ahptypes.ChatSummary{
 			{
-				Resource: defaultChatURI,
-				Title:    s.Title,
-				Status:   ahptypes.SessionStatusIdle,
+				Resource:   defaultChatURI,
+				Title:      s.Title,
+				Status:     ahptypes.SessionStatusIdle,
+				ModifiedAt: updatedStr,
 			},
 		},
 		DefaultChat: &defaultChatURI,
 	}
 	h.sessions[sessionURI] = sessState
 	return sessState
+}
+
+func (h *Host) ensureChatLoaded(ctx context.Context, chatURI string) (string, string) {
+	h.mu.RLock()
+	sessionURI, hasSess := h.chatToSession[chatURI]
+	_, hasChat := h.chats[chatURI]
+	var provider string
+	if hasSess {
+		if sess, ok := h.sessions[sessionURI]; ok {
+			provider = sess.Provider
+		}
+	}
+	h.mu.RUnlock()
+	if hasChat && hasSess {
+		return sessionURI, provider
+	}
+
+	var sessionID string
+	if hasSess && strings.HasPrefix(sessionURI, "ahp-session:/") {
+		sessionID = strings.TrimPrefix(sessionURI, "ahp-session:/")
+	} else if strings.HasPrefix(chatURI, "ahp-chat:/") {
+		sessionID = strings.TrimPrefix(chatURI, "ahp-chat:/")
+	}
+	if sessionID == "" {
+		return sessionURI, provider
+	}
+
+	storedSess, err := h.store.GetSession(ctx, sessionID)
+	if err != nil || storedSess == nil {
+		return sessionURI, provider
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.chats[chatURI]; !ok {
+		h.hydrateSession(storedSess)
+	}
+	sessionURI = h.chatToSession[chatURI]
+	if sess, ok := h.sessions[sessionURI]; ok {
+		provider = sess.Provider
+	} else {
+		provider = storedSess.PersonaID
+	}
+	return sessionURI, provider
+}
+
+func turnCancelKey(chatURI, turnID string) string {
+	return chatURI + "|" + turnID
+}
+
+func (h *Host) registerTurnCancel(chatURI, turnID string, cancel context.CancelFunc) {
+	if turnID == "" || cancel == nil {
+		return
+	}
+	h.mu.Lock()
+	h.activeTurnCancels[turnCancelKey(chatURI, turnID)] = cancel
+	h.mu.Unlock()
+}
+
+func (h *Host) clearTurnCancel(chatURI, turnID string) {
+	if turnID == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.activeTurnCancels, turnCancelKey(chatURI, turnID))
+	h.mu.Unlock()
+}
+
+func (h *Host) cancelTurn(chatURI, turnID string) {
+	if turnID == "" {
+		return
+	}
+	h.mu.Lock()
+	key := turnCancelKey(chatURI, turnID)
+	cancel := h.activeTurnCancels[key]
+	delete(h.activeTurnCancels, key)
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // CanReplay checks if missed actions can be replayed from the buffer.

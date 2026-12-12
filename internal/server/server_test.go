@@ -719,10 +719,13 @@ func TestWorkflowQueueAndDeleteEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(htmlBytes)
-	for _, needle := range []string{"automationQueueList", "/api/v1/workflows/queue", "removeWorkflowRun", "automation/queueChanged"} {
+	for _, needle := range []string{"automationQueueList", "/api/v1/workflows/queue", "removeWorkflowRun", "automation/queueChanged", "generateUUID", "snap.state.session || snap.state", "snap.state.chat || snap.state", "chat/activityChanged", "p.kind === 'error'"} {
 		if !strings.Contains(html, needle) {
 			t.Errorf("expected embedded UI HTML to contain %q", needle)
 		}
+	}
+	if strings.Contains(html, "const sessionId = crypto.randomUUID()") {
+		t.Errorf("embedded UI HTML must not call unguarded crypto.randomUUID()")
 	}
 }
 

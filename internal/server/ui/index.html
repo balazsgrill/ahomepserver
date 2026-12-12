@@ -357,6 +357,7 @@
         this.url = url;
         this.ws = null;
         this.nextId = 1;
+        this.clientSeq = 1;
         this.pendingRequests = new Map();
         this.subscriptions = new Set();
         this.onActionCallbacks = [];
@@ -387,6 +388,10 @@
 
         this.ws.onclose = () => {
           this.isConnected = false;
+          for (const [, pending] of this.pendingRequests.entries()) {
+            pending.reject(new Error('WebSocket disconnected'));
+          }
+          this.pendingRequests.clear();
           statusBadge.textContent = 'Disconnected';
           statusBadge.className = 'badge err';
           setTimeout(() => this.connect(), 3000);
@@ -409,6 +414,10 @@
 
       call(method, params = {}) {
         return new Promise((resolve, reject) => {
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            reject(new Error('WebSocket is not connected'));
+            return;
+          }
           const id = this.nextId++;
           this.pendingRequests.set(id, { resolve, reject });
           const req = {
@@ -422,12 +431,23 @@
       }
 
       notify(method, params = {}) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
         const notif = {
           jsonrpc: '2.0',
           method: method,
           params: params
         };
         this.ws.send(JSON.stringify(notif));
+      }
+
+      dispatchAction(channel, action) {
+        this.notify('dispatchAction', {
+          channel: channel,
+          clientSeq: this.clientSeq++,
+          action: action
+        });
       }
 
       handleMessage(msg) {
@@ -502,10 +522,32 @@
     let automations = [];
     let sessions = [];
     let currentSessionId = null;
+    let currentSessionUri = null;
     let currentChatUri = null;
     let activeTurnId = null;
     let currentAssistantPartId = null;
     let activeQueueIds = new Set();
+    const toolCallNames = new Map();
+    const pendingLocalTurnIds = new Set();
+
+    function generateUUID() {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+      if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(16);
+        window.crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+        const r = Math.random() * 16 | 0;
+        const v = c === 'x' ? r : (r & 0x3 | 0x8);
+        return v.toString(16);
+      });
+    }
 
     function getApiKey() {
       const params = new URLSearchParams(location.search);
@@ -536,6 +578,7 @@
         } else if (method === 'root/sessionRemoved') {
           if (params.session === `ahp-session:/${currentSessionId}`) {
             currentSessionId = null;
+            currentSessionUri = null;
             currentChatUri = null;
             renderChatEmpty();
           }
@@ -690,7 +733,7 @@
           const sid = s.resource.replace('ahp-session:/', '');
           const isSelected = sid === currentSessionId;
           return `
-            <div class="session-item ${isSelected ? 'active' : ''}" onclick="selectSession('${sid}')">
+            <div class="session-item ${isSelected ? 'active' : ''}" onclick="selectSession('${escapeHtml(sid)}')">
               <div style="width:100%;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
                   <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.title || sid.slice(0,8))}</div>
@@ -707,16 +750,30 @@
     }
 
     async function createNewSession() {
+      if (!client || !client.isConnected) {
+        alert('Not connected to AHP server yet.');
+        return;
+      }
       const provider = document.getElementById('sessionPersonaSelect').value;
+      if (!provider) {
+        alert('No agent/persona available to start a session.');
+        return;
+      }
       const title = document.getElementById('sessionTitleInput').value.trim();
-      const sessionId = crypto.randomUUID();
-      const sessionUri = `ahp-session:/${sessionId}`;
 
       try {
+        const sessionId = generateUUID();
+        const sessionUri = `ahp-session:/${sessionId}`;
         await client.call('createSession', {
           channel: sessionUri,
           provider: provider
         });
+        if (title) {
+          client.dispatchAction(sessionUri, {
+            type: 'session/titleChanged',
+            title: title
+          });
+        }
         document.getElementById('sessionTitleInput').value = '';
         currentSessionId = sessionId;
         await selectSession(sessionId);
@@ -726,27 +783,40 @@
     }
 
     async function selectSession(sessionId) {
-      currentSessionId = sessionId;
+      if (!sessionId) return;
       const sessionUri = `ahp-session:/${sessionId}`;
+      if (client && client.isConnected) {
+        if (currentChatUri) {
+          client.notify('unsubscribe', { channel: currentChatUri });
+        }
+        if (currentSessionUri && currentSessionUri !== sessionUri) {
+          client.notify('unsubscribe', { channel: currentSessionUri });
+        }
+      }
+
+      currentSessionId = sessionId;
+      currentSessionUri = sessionUri;
+      currentChatUri = null;
       document.getElementById('activeSessionTitle').textContent = `Session ${sessionId.slice(0, 8)}`;
       document.getElementById('activeSessionUri').textContent = sessionUri;
       document.getElementById('disposeSessionBtn').style.display = 'inline-block';
+      document.getElementById('chatStatus').textContent = '';
 
       await loadSessions();
 
       try {
         const res = await client.call('subscribe', { channel: sessionUri });
         const snap = res.snapshot;
-        if (snap && snap.state && snap.state.session) {
-          const sess = snap.state.session;
+        const sess = snap && snap.state ? (snap.state.session || snap.state) : null;
+        if (sess) {
           document.getElementById('activeSessionTitle').textContent = sess.title || sessionId.slice(0, 8);
-          if (sess.defaultChat) {
-            currentChatUri = sess.defaultChat;
-            await selectChat(sess.defaultChat);
-          }
+          const chatUri = sess.defaultChat || (sess.chats && sess.chats[0] && sess.chats[0].resource) || `ahp-chat:/${sessionId}`;
+          currentChatUri = chatUri;
+          await selectChat(chatUri);
         }
       } catch (err) {
         console.error('Failed to subscribe to session:', err);
+        document.getElementById('chatStatus').textContent = 'Failed to open session: ' + (err.message || JSON.stringify(err));
       }
     }
 
@@ -755,11 +825,13 @@
       try {
         const res = await client.call('subscribe', { channel: chatUri });
         const snap = res.snapshot;
-        if (snap && snap.state && snap.state.chat) {
-          renderChatState(snap.state.chat);
+        const chat = snap && snap.state ? (snap.state.chat || snap.state) : null;
+        if (chat) {
+          renderChatState(chat);
         }
       } catch (err) {
         console.error('Failed to subscribe to chat:', err);
+        document.getElementById('chatStatus').textContent = 'Failed to load chat: ' + (err.message || JSON.stringify(err));
       }
     }
 
@@ -774,38 +846,87 @@
       }
     }
 
+    function setSessionStatusBadge(label, variant) {
+      const el = document.getElementById('activeSessionStatus');
+      if (!el) return;
+      el.textContent = label || 'idle';
+      el.className = variant ? `badge ${variant}` : 'badge';
+    }
+
+    function clearChatPlaceholder() {
+      const box = document.getElementById('chatMessages');
+      const ph = box.querySelector('[data-placeholder="true"]');
+      if (ph) ph.remove();
+    }
+
+    function formatStringOrMarkdown(val) {
+      if (!val) return '';
+      if (typeof val === 'string') return val;
+      return val.plain || val.value || val.markdown || '';
+    }
+
     function renderChatEmpty() {
       document.getElementById('activeSessionTitle').textContent = 'No session selected';
       document.getElementById('activeSessionUri').textContent = '';
       document.getElementById('disposeSessionBtn').style.display = 'none';
-      document.getElementById('chatMessages').innerHTML = `<div style="color:var(--muted);margin:auto;">Select or create a session to begin chatting over standard AHP WebSocket.</div>`;
+      document.getElementById('chatStatus').textContent = '';
+      setSessionStatusBadge('idle', '');
+      document.getElementById('chatMessages').innerHTML = `<div data-placeholder="true" style="color:var(--muted);margin:auto;">Select or create a session to begin chatting over standard AHP WebSocket.</div>`;
     }
 
     function renderChatState(chatState) {
       const box = document.getElementById('chatMessages');
+      const statusEl = document.getElementById('chatStatus');
       box.innerHTML = '';
-      if (!chatState.turns || !chatState.turns.length) {
-        box.innerHTML = `<div style="color:var(--muted);margin:auto;">Session ready. Send a message below!</div>`;
+
+      const turns = chatState.turns || [];
+      const activeTurn = chatState.activeTurn || null;
+      if (!turns.length && !activeTurn) {
+        box.innerHTML = `<div data-placeholder="true" style="color:var(--muted);margin:auto;">Session ready. Send a message below!</div>`;
+        setSessionStatusBadge('idle', '');
+        statusEl.textContent = chatState.activity || '';
         return;
       }
 
-      chatState.turns.forEach(t => {
-        // User message
+      const renderTurn = (t, isActive) => {
         if (t.message) {
           const userTime = t.startedAt ? `<div style="font-size:0.7rem;opacity:0.7;margin-bottom:0.25rem;">${formatDateTime(t.startedAt)}</div>` : '';
           box.innerHTML += `<div class="msg user">${userTime}${escapeHtml(t.message.text)}</div>`;
         }
-        // Response parts
-        (t.responseParts || []).forEach(p => {
+        const parts = t.responseParts || [];
+        parts.forEach(p => {
           if (p.kind === 'markdown') {
-            box.innerHTML += `<div class="msg assistant">${escapeHtml(p.content)}</div>`;
+            if (!p.content && !isActive && parts.length > 1) return;
+            const idAttr = isActive && p.id ? ` id="part-${escapeHtml(p.id)}"` : '';
+            box.innerHTML += `<div class="msg assistant"${idAttr}>${escapeHtml(p.content || '')}</div>`;
           } else if (p.kind === 'toolCall' && p.toolCall) {
             const tc = p.toolCall;
-            const past = tc.pastTenseMessage ? (tc.pastTenseMessage.plain || '') : `Executed ${tc.toolName}`;
-            box.innerHTML += `<div class="msg tool">⚡ Tool: <b>${escapeHtml(tc.displayName || tc.toolName)}</b>\n${escapeHtml(past)}</div>`;
+            const past = formatStringOrMarkdown(tc.pastTenseMessage || tc.invocationMessage) || `Executed ${tc.toolName || 'tool'}`;
+            const outText = (tc.content || []).map(c => c.text || '').filter(Boolean).join('\n');
+            box.innerHTML += `<div class="msg tool">⚡ Tool: <b>${escapeHtml(tc.displayName || tc.toolName)}</b>\n${escapeHtml(past)}${outText ? '\n' + escapeHtml(outText) : ''}</div>`;
+          } else if (p.kind === 'error' && p.error) {
+            const errMsg = p.error.message || 'Turn failed';
+            box.innerHTML += `<div class="msg tool" style="border-left-color:var(--danger);color:#fca5a5;">⚠️ Error: ${escapeHtml(errMsg)}</div>`;
           }
         });
-      });
+      };
+
+      turns.forEach(t => renderTurn(t, false));
+      if (activeTurn) {
+        activeTurnId = activeTurn.id;
+        renderTurn(activeTurn, true);
+        setSessionStatusBadge('running', 'warn');
+        statusEl.textContent = chatState.activity || 'Agent thinking...';
+      } else {
+        activeTurnId = null;
+        const lastTurn = turns[turns.length - 1];
+        if (lastTurn && lastTurn.state === 'error') {
+          setSessionStatusBadge('error', 'err');
+        } else {
+          setSessionStatusBadge('idle', '');
+        }
+        statusEl.textContent = chatState.activity || '';
+      }
       box.scrollTop = box.scrollHeight;
     }
 
@@ -815,20 +936,36 @@
 
       switch (action.type) {
         case 'chat/turnStarted':
+          clearChatPlaceholder();
           activeTurnId = action.turnId;
           statusEl.textContent = 'Agent thinking...';
+          setSessionStatusBadge('running', 'warn');
+          if (!pendingLocalTurnIds.delete(action.turnId) && action.message && action.message.text) {
+            const userEl = document.createElement('div');
+            userEl.className = 'msg user';
+            const timeHtml = action.startedAt ? `<div style="font-size:0.7rem;opacity:0.7;margin-bottom:0.25rem;">${formatDateTime(action.startedAt)}</div>` : '';
+            userEl.innerHTML = `${timeHtml}${escapeHtml(action.message.text)}`;
+            box.appendChild(userEl);
+            box.scrollTop = box.scrollHeight;
+          }
+          break;
+        case 'chat/activityChanged':
+          statusEl.textContent = action.activity || '';
           break;
         case 'chat/responsePart':
+          clearChatPlaceholder();
           if (action.part && action.part.kind === 'markdown') {
             currentAssistantPartId = action.part.id;
             const newMsg = document.createElement('div');
             newMsg.className = 'msg assistant';
             newMsg.id = `part-${currentAssistantPartId}`;
+            newMsg.textContent = action.part.content || '';
             box.appendChild(newMsg);
             box.scrollTop = box.scrollHeight;
           }
           break;
         case 'chat/delta':
+          clearChatPlaceholder();
           if (action.partId && action.content) {
             let el = document.getElementById(`part-${action.partId}`);
             if (!el) {
@@ -842,54 +979,78 @@
           }
           break;
         case 'chat/toolCallStart':
+          toolCallNames.set(action.toolCallId, action.displayName || action.toolName);
           statusEl.textContent = `Running tool ${action.displayName || action.toolName}...`;
           break;
-        case 'chat/toolCallComplete':
+        case 'chat/toolCallComplete': {
+          clearChatPlaceholder();
           const toolEl = document.createElement('div');
           toolEl.className = 'msg tool';
-          const toolName = action.toolCallId || 'tool';
+          const toolName = toolCallNames.get(action.toolCallId) || action.toolCallId || 'tool';
+          toolCallNames.delete(action.toolCallId);
           const out = action.result && action.result.content && action.result.content[0] ? action.result.content[0].text : 'Done';
           toolEl.textContent = `⚡ Tool (${toolName}):\n${out}`;
           box.appendChild(toolEl);
           box.scrollTop = box.scrollHeight;
           break;
+        }
         case 'chat/turnComplete':
           statusEl.textContent = '';
+          setSessionStatusBadge('idle', '');
           activeTurnId = null;
+          loadSessions();
           break;
-        case 'chat/error':
-          statusEl.textContent = `Error: ${action.part ? action.part.error.message : 'Turn failed'}`;
+        case 'chat/error': {
+          clearChatPlaceholder();
+          const errMsg = action.part && action.part.error ? action.part.error.message : 'Turn failed';
+          const errEl = document.createElement('div');
+          errEl.className = 'msg tool';
+          errEl.style.borderLeftColor = 'var(--danger)';
+          errEl.style.color = '#fca5a5';
+          errEl.textContent = `⚠️ Error: ${errMsg}`;
+          box.appendChild(errEl);
+          box.scrollTop = box.scrollHeight;
+          statusEl.textContent = `Error: ${errMsg}`;
+          setSessionStatusBadge('error', 'err');
           activeTurnId = null;
+          loadSessions();
           break;
+        }
       }
     }
 
     async function sendMessage() {
+      if (!client || !client.isConnected) {
+        alert('Not connected to AHP server yet.');
+        return;
+      }
       const input = document.getElementById('chatInput');
       const text = input.value.trim();
       if (!text) return;
       if (!currentSessionId || !currentChatUri) {
         await createNewSession();
+        if (!currentChatUri) return;
       }
       input.value = '';
+      clearChatPlaceholder();
 
       const box = document.getElementById('chatMessages');
       const nowIso = new Date().toISOString();
-      box.innerHTML += `<div class="msg user"><div style="font-size:0.7rem;opacity:0.7;margin-bottom:0.25rem;">${formatDateTime(nowIso)}</div>${escapeHtml(text)}</div>`;
+      const userEl = document.createElement('div');
+      userEl.className = 'msg user';
+      userEl.innerHTML = `<div style="font-size:0.7rem;opacity:0.7;margin-bottom:0.25rem;">${formatDateTime(nowIso)}</div>${escapeHtml(text)}`;
+      box.appendChild(userEl);
       box.scrollTop = box.scrollHeight;
 
-      const turnId = 'turn-' + Math.random().toString(36).substring(2, 9);
-      client.notify('dispatchAction', {
-        channel: currentChatUri,
-        clientSeq: 1,
-        action: {
-          type: 'chat/turnStarted',
-          turnId: turnId,
-          startedAt: nowIso,
-          message: {
-            text: text,
-            origin: { kind: 'user' }
-          }
+      const turnId = 'turn-' + generateUUID();
+      pendingLocalTurnIds.add(turnId);
+      client.dispatchAction(currentChatUri, {
+        type: 'chat/turnStarted',
+        turnId: turnId,
+        startedAt: nowIso,
+        message: {
+          text: text,
+          origin: { kind: 'user' }
         }
       });
     }

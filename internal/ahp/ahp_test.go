@@ -21,6 +21,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/google/uuid"
+	ahpsdk "github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 )
 
@@ -913,5 +914,535 @@ func TestAHPWebSocketAuthSameOriginAndAPIKey(t *testing.T) {
 	resp = dialAndSubscribe(wsURL+"?token=secret-ws-key", nil)
 	if resp.SuccessResponse == nil {
 		t.Fatalf("expected ?token= WS client to succeed, got %+v", resp)
+	}
+}
+
+func TestAHPSessionAndChatJSONDefaultsAndActiveClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ts, _ := setupTestAHP(t)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+
+	rpc, err := newWSRPC(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("failed to connect ws: %v", err)
+	}
+	defer rpc.Close()
+
+	_, err = rpc.Call(ctx, "initialize", ahptypes.InitializeParams{
+		Channel:          "ahp-root://",
+		ProtocolVersions: []string{"1.1.0"},
+		ClientId:         "defaults-tester",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// resolveSessionConfig must succeed with valid JSON schema
+	cfgResp, err := rpc.Call(ctx, "resolveSessionConfig", ahptypes.ResolveSessionConfigParams{
+		Channel:  "ahp-root://",
+		Provider: ptr("test-bot"),
+	})
+	if err != nil || cfgResp.SuccessResponse == nil {
+		t.Fatalf("resolveSessionConfig failed: %+v, err: %v", cfgResp, err)
+	}
+	var cfgRes ahptypes.ResolveSessionConfigResult
+	if err := json.Unmarshal(cfgResp.SuccessResponse.Result, &cfgRes); err != nil {
+		t.Fatalf("failed to unmarshal ResolveSessionConfigResult: %v", err)
+	}
+	if cfgRes.Schema.Type != "object" || cfgRes.Schema.Properties == nil || cfgRes.Values == nil {
+		t.Fatalf("unexpected ResolveSessionConfigResult: %+v", cfgRes)
+	}
+
+	// 1. Session created without ActiveClient must serialize activeClients as [] (not null) and valid modifiedAt
+	sessID1 := uuid.NewString()
+	sessURI1 := fmt.Sprintf("ahp-session:/%s", sessID1)
+	createResp, err := rpc.Call(ctx, "createSession", ahptypes.CreateSessionParams{
+		Channel:  sessURI1,
+		Provider: ptr("test-bot"),
+	})
+	if err != nil || createResp.SuccessResponse == nil {
+		t.Fatalf("createSession 1 failed: %+v, err: %v", createResp, err)
+	}
+
+	subResp, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: sessURI1})
+	if err != nil || subResp.SuccessResponse == nil {
+		t.Fatalf("subscribe session 1 failed: %+v, err: %v", subResp, err)
+	}
+	rawSess := string(subResp.SuccessResponse.Result)
+	if !strings.Contains(rawSess, `"activeClients":[]`) {
+		t.Fatalf("expected activeClients to serialize as [], got: %s", rawSess)
+	}
+	var sessSubRes ahptypes.SubscribeResult
+	if err := json.Unmarshal(subResp.SuccessResponse.Result, &sessSubRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessSubRes.Snapshot.State.Session.Chats) == 0 || sessSubRes.Snapshot.State.Session.Chats[0].ModifiedAt == "" {
+		t.Fatalf("expected non-empty ChatSummary.ModifiedAt, got: %+v", sessSubRes.Snapshot.State.Session.Chats)
+	}
+
+	chatURI1 := *sessSubRes.Snapshot.State.Session.DefaultChat
+	chatSubResp, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: chatURI1})
+	if err != nil || chatSubResp.SuccessResponse == nil {
+		t.Fatalf("subscribe chat 1 failed: %+v, err: %v", chatSubResp, err)
+	}
+	var chatSubRes ahptypes.SubscribeResult
+	if err := json.Unmarshal(chatSubResp.SuccessResponse.Result, &chatSubRes); err != nil {
+		t.Fatal(err)
+	}
+	if chatSubRes.Snapshot.State.Chat.ModifiedAt == "" {
+		t.Fatalf("expected non-empty ChatState.ModifiedAt")
+	}
+
+	// 2. Session created with ActiveClient preserves it
+	sessID2 := uuid.NewString()
+	sessURI2 := fmt.Sprintf("ahp-session:/%s", sessID2)
+	createResp2, err := rpc.Call(ctx, "createSession", ahptypes.CreateSessionParams{
+		Channel:  sessURI2,
+		Provider: ptr("test-bot"),
+		ActiveClient: &ahptypes.SessionActiveClient{
+			ClientId: "defaults-tester",
+			Tools:    []ahptypes.ToolDefinition{},
+		},
+	})
+	if err != nil || createResp2.SuccessResponse == nil {
+		t.Fatalf("createSession 2 failed: %+v, err: %v", createResp2, err)
+	}
+	subResp2, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: sessURI2})
+	if err != nil || subResp2.SuccessResponse == nil {
+		t.Fatal(err)
+	}
+	var sessSubRes2 ahptypes.SubscribeResult
+	if err := json.Unmarshal(subResp2.SuccessResponse.Result, &sessSubRes2); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessSubRes2.Snapshot.State.Session.ActiveClients) != 1 || sessSubRes2.Snapshot.State.Session.ActiveClients[0].ClientId != "defaults-tester" {
+		t.Fatalf("expected preserved activeClient, got: %+v", sessSubRes2.Snapshot.State.Session.ActiveClients)
+	}
+}
+
+func TestAHPToolCallingTurnReplayNoDuplicationAndAutoConfirmed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Mock MCP Server
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "get_temp", "description": "Reads temp", "inputSchema": map[string]any{"type": "object"}},
+					},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]string{{"type": "text", "text": "21.5 C"}},
+				},
+			})
+		case "prompts/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"prompts": []any{}}})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	// 2. Mock LLM Server requesting tool call then answering
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		hasTool := false
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				hasTool = true
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !hasTool {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{{
+							"id":       "call_1",
+							"type":     "function",
+							"function": map[string]string{"name": "sensors__get_temp", "arguments": `{}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "Tool returned 21.5 C.",
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	tempDir := t.TempDir()
+	pDir := filepath.Join(tempDir, "tool-bot")
+	_ = os.MkdirAll(pDir, 0o755)
+	cfgYAML := fmt.Sprintf("id: tool-bot\nname: Tool Bot\nllm:\n  endpoint: %s\n  model: test-model\nmcp_servers:\n  - name: sensors\n    url: %s\n", llmSrv.URL, mcpSrv.URL)
+	_ = os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte(cfgYAML), 0o644)
+	_ = os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte("You are Tool Bot."), 0o644)
+
+	cfg := &config.Config{DatabaseURL: "memory://", PersonasDir: tempDir, MaxAgentTurn: 5}
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(tempDir, 0, nil)
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	host := ahp.NewHost(cfg, tokens, pMgr, store.NewMemoryStore(), agent.NewRunner(tokens, 5))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ahp", ahp.UpgradeHandler(host))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+	rpc, err := newWSRPC(ctx, wsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpc.Close()
+
+	initResp, err := rpc.Call(ctx, "initialize", ahptypes.InitializeParams{
+		Channel:          "ahp-root://",
+		ProtocolVersions: []string{"1.1.0"},
+		ClientId:         "tool-tester",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initRes ahptypes.InitializeResult
+	_ = json.Unmarshal(initResp.SuccessResponse.Result, &initRes)
+
+	sessID := uuid.NewString()
+	sessURI := fmt.Sprintf("ahp-session:/%s", sessID)
+	chatURI := fmt.Sprintf("ahp-chat:/%s", sessID)
+	if resp, err := rpc.Call(ctx, "createSession", ahptypes.CreateSessionParams{Channel: sessURI, Provider: ptr("tool-bot")}); err != nil || resp.SuccessResponse == nil {
+		t.Fatalf("createSession failed: %+v, err: %v", resp, err)
+	}
+	if resp, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: chatURI}); err != nil || resp.SuccessResponse == nil {
+		t.Fatalf("subscribe chat failed: %+v, err: %v", resp, err)
+	}
+
+	turnID := "turn-" + uuid.NewString()[:8]
+	if err := rpc.Notify(ctx, "dispatchAction", ahptypes.DispatchActionParams{
+		Channel:   chatURI,
+		ClientSeq: 1,
+		Action: ahptypes.StateAction{
+			Value: &ahptypes.ChatTurnStartedAction{
+				Type:      ahptypes.ActionTypeChatTurnStarted,
+				TurnId:    turnID,
+				StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
+				Message: ahptypes.Message{
+					Text:   "Read temperature",
+					Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var actionOrder []string
+	var sawActivity bool
+	var sawAutoConfirmed bool
+	for {
+		msg, err := rpc.ReadMessage(ctx)
+		if err != nil {
+			t.Fatalf("ReadMessage failed: %v", err)
+		}
+		if msg.Notification == nil || msg.Notification.Method != "action" {
+			continue
+		}
+		var env ahptypes.ActionEnvelope
+		if err := json.Unmarshal(msg.Notification.Params, &env); err != nil {
+			t.Fatal(err)
+		}
+		switch a := env.Action.Value.(type) {
+		case *ahptypes.ChatActivityChangedAction:
+			if a.Activity != nil && *a.Activity != "" {
+				sawActivity = true
+			}
+		case *ahptypes.ChatToolCallReadyAction:
+			actionOrder = append(actionOrder, "toolCallReady")
+			if a.Confirmed != nil && *a.Confirmed == ahptypes.ToolCallConfirmationReasonNotNeeded {
+				sawAutoConfirmed = true
+			}
+		case *ahptypes.ChatToolCallCompleteAction:
+			actionOrder = append(actionOrder, "toolCallComplete")
+		case *ahptypes.ChatResponsePartAction:
+			actionOrder = append(actionOrder, "responsePart")
+		case *ahptypes.ChatTurnCompleteAction:
+			actionOrder = append(actionOrder, "turnComplete")
+			goto turnDone
+		case *ahptypes.ChatErrorAction:
+			t.Fatalf("unexpected ChatErrorAction: %+v", a)
+		}
+	}
+
+turnDone:
+	if !sawActivity {
+		t.Errorf("expected at least one non-empty chat/activityChanged action")
+	}
+	if !sawAutoConfirmed {
+		t.Errorf("expected chat/toolCallReady to include Confirmed=not-needed")
+	}
+
+	// Ensure responsePart appeared AFTER toolCallComplete
+	toolCompleteIdx, respPartIdx := -1, -1
+	for i, name := range actionOrder {
+		if name == "toolCallComplete" {
+			toolCompleteIdx = i
+		}
+		if name == "responsePart" && respPartIdx == -1 {
+			respPartIdx = i
+		}
+	}
+	if toolCompleteIdx == -1 || respPartIdx == -1 || respPartIdx < toolCompleteIdx {
+		t.Errorf("expected markdown responsePart after toolCallComplete, got order: %v", actionOrder)
+	}
+
+	// Verify final ChatState is Idle (not InputNeeded) and has toolCall before markdown
+	chatSnap, err := host.GetSnapshot(ctx, chatURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatSnap.State.Chat.Status != ahptypes.SessionStatusIdle {
+		t.Errorf("expected final ChatState.Status=Idle (%d), got %d", ahptypes.SessionStatusIdle, chatSnap.State.Chat.Status)
+	}
+	if len(chatSnap.State.Chat.Turns) != 1 || len(chatSnap.State.Chat.Turns[0].ResponseParts) != 2 {
+		t.Fatalf("expected 1 turn with 2 response parts, got: %+v", chatSnap.State.Chat.Turns)
+	}
+	if _, ok := chatSnap.State.Chat.Turns[0].ResponseParts[0].Value.(*ahptypes.ToolCallResponsePart); !ok {
+		t.Errorf("expected first response part to be ToolCallResponsePart")
+	}
+	if md, ok := chatSnap.State.Chat.Turns[0].ResponseParts[1].Value.(*ahptypes.MarkdownResponsePart); !ok || md.Content != "Tool returned 21.5 C." {
+		t.Errorf("expected second response part to be markdown with exact content, got: %+v", chatSnap.State.Chat.Turns[0].ResponseParts[1].Value)
+	}
+
+	// Reconnect replay into a fresh ChatState using official SDK reducer must NOT duplicate text!
+	reconResp, err := rpc.Call(ctx, "reconnect", ahptypes.ReconnectParams{
+		Channel:           "ahp-root://",
+		ClientId:          "tool-tester",
+		LastSeenServerSeq: initRes.ServerSeq,
+		Subscriptions:     []string{chatURI},
+	})
+	if err != nil || reconResp.SuccessResponse == nil {
+		t.Fatalf("reconnect failed: %+v, err: %v", reconResp, err)
+	}
+	var reconRes ahptypes.ReconnectResult
+	if err := json.Unmarshal(reconResp.SuccessResponse.Result, &reconRes); err != nil {
+		t.Fatal(err)
+	}
+	replay := reconRes.Value.(*ahptypes.ReconnectReplayResult)
+	replayedChat := &ahptypes.ChatState{Resource: chatURI, Turns: []ahptypes.Turn{}}
+	for _, env := range replay.Actions {
+		if env.Channel == chatURI {
+			ahpsdk.ApplyActionToChat(replayedChat, env.Action)
+		}
+	}
+	if len(replayedChat.Turns) != 1 || len(replayedChat.Turns[0].ResponseParts) != 2 {
+		t.Fatalf("expected 1 replayed turn with 2 parts, got: %+v", replayedChat.Turns)
+	}
+	replayedMD := replayedChat.Turns[0].ResponseParts[1].Value.(*ahptypes.MarkdownResponsePart)
+	if replayedMD.Content != "Tool returned 21.5 C." {
+		t.Fatalf("expected non-duplicated replayed markdown %q, got %q", "Tool returned 21.5 C.", replayedMD.Content)
+	}
+}
+
+func TestAHPHydratedSessionAndEmptyStartedAtAndTitleUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// LLM echoes which persona system prompt was used
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sysPrompt := ""
+		if len(req.Messages) > 0 {
+			sysPrompt = req.Messages[0].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "Persona: " + strings.TrimSpace(sysPrompt),
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	tempDir := t.TempDir()
+	for _, p := range []struct{ id, prompt string }{
+		{"alpha-bot", "ALPHA_PROMPT"},
+		{"beta-bot", "BETA_PROMPT"},
+	} {
+		pDir := filepath.Join(tempDir, p.id)
+		_ = os.MkdirAll(pDir, 0o755)
+		cfgYAML := fmt.Sprintf("id: %s\nname: %s\nllm:\n  endpoint: %s\n  model: test-model\n", p.id, p.id, llmSrv.URL)
+		_ = os.WriteFile(filepath.Join(pDir, "config.yaml"), []byte(cfgYAML), 0o644)
+		_ = os.WriteFile(filepath.Join(pDir, "prompt.md"), []byte(p.prompt), 0o644)
+	}
+
+	st := store.NewMemoryStore()
+	persistedID := uuid.NewString()
+	now := time.Now().UTC()
+	if err := st.CreateSession(ctx, &store.Session{
+		ID:        persistedID,
+		PersonaID: "beta-bot",
+		Title:     "Persisted Beta Session",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{DatabaseURL: "memory://", PersonasDir: tempDir, MaxAgentTurn: 5}
+	tokens := config.NewTokenResolver("")
+	pMgr := persona.NewManager(tempDir, 0, nil)
+	if _, err := pMgr.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh Host simulating server restart (in-memory maps are empty)
+	host := ahp.NewHost(cfg, tokens, pMgr, st, agent.NewRunner(tokens, 5))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ahp", ahp.UpgradeHandler(host))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ahp"
+	rpc, err := newWSRPC(ctx, wsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpc.Close()
+
+	if resp, err := rpc.Call(ctx, "initialize", ahptypes.InitializeParams{
+		Channel:              "ahp-root://",
+		ProtocolVersions:     []string{"1.1.0"},
+		ClientId:             "hydrate-tester",
+		InitialSubscriptions: []string{"ahp-root://"},
+	}); err != nil || resp.SuccessResponse == nil {
+		t.Fatalf("initialize failed: %+v, err: %v", resp, err)
+	}
+
+	chatURI := fmt.Sprintf("ahp-chat:/%s", persistedID)
+	sessURI := fmt.Sprintf("ahp-session:/%s", persistedID)
+
+	// Subscribe only to chatURI (not sessionURI) and dispatch turnStarted with empty StartedAt
+	if resp, err := rpc.Call(ctx, "subscribe", ahptypes.SubscribeParams{Channel: chatURI}); err != nil || resp.SuccessResponse == nil {
+		t.Fatalf("subscribe chat failed: %+v, err: %v", resp, err)
+	}
+	if err := rpc.Notify(ctx, "dispatchAction", ahptypes.DispatchActionParams{
+		Channel:   chatURI,
+		ClientSeq: 1,
+		Action: ahptypes.StateAction{
+			Value: &ahptypes.ChatTurnStartedAction{
+				Type:      ahptypes.ActionTypeChatTurnStarted,
+				TurnId:    "turn-hydrated",
+				StartedAt: "", // server must fill valid RFC3339Nano
+				Message: ahptypes.Message{
+					Text:   "Who are you?",
+					Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var deltaText string
+	for {
+		msg, err := rpc.ReadMessage(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Notification == nil || msg.Notification.Method != "action" {
+			continue
+		}
+		var env ahptypes.ActionEnvelope
+		if err := json.Unmarshal(msg.Notification.Params, &env); err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := env.Action.Value.(*ahptypes.ChatDeltaAction); ok {
+			deltaText += d.Content
+		}
+		if _, ok := env.Action.Value.(*ahptypes.ChatTurnCompleteAction); ok {
+			break
+		}
+	}
+	if !strings.Contains(deltaText, "BETA_PROMPT") {
+		t.Fatalf("expected hydrated session to run beta-bot persona, got reply: %q", deltaText)
+	}
+
+	// Dispatch session/titleChanged and verify store + root/sessionSummaryChanged notification
+	if err := rpc.Notify(ctx, "dispatchAction", ahptypes.DispatchActionParams{
+		Channel:   sessURI,
+		ClientSeq: 2,
+		Action: ahptypes.StateAction{
+			Value: &ahptypes.SessionTitleChangedAction{
+				Type:  ahptypes.ActionTypeSessionTitleChanged,
+				Title: "Renamed Beta Session",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sawTitleChanged := false
+	for !sawTitleChanged {
+		msg, err := rpc.ReadMessage(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Notification != nil && msg.Notification.Method == "root/sessionSummaryChanged" {
+			var p ahptypes.SessionSummaryChangedParams
+			if err := json.Unmarshal(msg.Notification.Params, &p); err == nil {
+				if p.Session == sessURI && p.Changes.Title != nil && *p.Changes.Title == "Renamed Beta Session" {
+					sawTitleChanged = true
+				}
+			}
+		}
+	}
+	updatedSess, err := st.GetSession(ctx, persistedID)
+	if err != nil || updatedSess.Title != "Renamed Beta Session" {
+		t.Fatalf("expected persisted session title to be updated, got %+v (err=%v)", updatedSess, err)
 	}
 }

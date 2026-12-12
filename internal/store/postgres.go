@@ -172,6 +172,18 @@ func (s *PostgresStore) ListSessions(ctx context.Context, personaID string, limi
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) UpdateSessionTitle(ctx context.Context, id, title string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = $1, updated_at = NOW() WHERE id = $2`, title, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *PostgresStore) DeleteSession(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = $1`, id)
 	if err != nil {

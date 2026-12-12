@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 )
 
 // MemoryStore is an in-memory implementation of Store for testing and local dev fallback.
@@ -61,6 +62,18 @@ func (m *MemoryStore) ListSessions(_ context.Context, personaID string, limit in
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) UpdateSessionTitle(_ context.Context, id, title string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[id]
+	if !ok {
+		return ErrNotFound
+	}
+	s.Title = title
+	s.UpdatedAt = time.Now().UTC()
+	return nil
 }
 
 func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {

@@ -41,8 +41,31 @@ func NewClientConn(host *Host, ws *websocket.Conn, authenticated bool) *ClientCo
 
 // Serve handles the read loop of the connection.
 func (c *ClientConn) Serve(ctx context.Context) {
+	c.ws.SetReadLimit(4 << 20)
 	c.host.RegisterClient(c)
+
+	pingCtx, pingCancel := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(pingCtx, 10*time.Second)
+				err := c.ws.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					slog.Debug("AHP client ping failed", "clientID", c.clientID, "err", err)
+					return
+				}
+			}
+		}
+	}()
+
 	defer func() {
+		pingCancel()
 		c.host.UnregisterClient(c)
 		_ = c.ws.Close(websocket.StatusNormalClosure, "connection closed")
 	}()
@@ -127,7 +150,9 @@ func (c *ClientConn) sendMessage(v any) {
 	defer c.writeMu.Unlock()
 	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = c.ws.Write(writeCtx, websocket.MessageText, data)
+	if err := c.ws.Write(writeCtx, websocket.MessageText, data); err != nil {
+		slog.Debug("AHP websocket write failed", "clientID", c.clientID, "err", err)
+	}
 }
 
 // CheckAuth verifies that the client is authorized if an API key is required.

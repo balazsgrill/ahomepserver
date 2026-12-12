@@ -32,6 +32,8 @@ func (c *ClientConn) handleRequest(ctx context.Context, req *ahptypes.JsonRpcReq
 		c.handleDisposeSession(ctx, req)
 	case "createChat":
 		c.handleCreateChat(ctx, req)
+	case "resolveSessionConfig":
+		c.handleResolveSessionConfig(ctx, req)
 	case "fetchTurns":
 		c.SendSuccess(req.ID, ahptypes.FetchTurnsResult{})
 	case "runAutomation":
@@ -200,13 +202,14 @@ func (c *ClientConn) handleListSessions(ctx context.Context, req *ahptypes.JsonR
 	for _, s := range sessions {
 		resURI := fmt.Sprintf("ahp-session:/%s", s.ID)
 		chatURI := fmt.Sprintf("ahp-chat:/%s", s.ID)
+		modStr := s.UpdatedAt.UTC().Format(time.RFC3339)
 		summary := ahptypes.SessionSummary{
 			Resource:    resURI,
 			Provider:    s.PersonaID,
 			Title:       s.Title,
 			Status:      ahptypes.SessionStatusIdle,
 			CreatedAt:   s.CreatedAt.UTC().Format(time.RFC3339),
-			ModifiedAt:  s.UpdatedAt.UTC().Format(time.RFC3339),
+			ModifiedAt:  modStr,
 			DefaultChat: ptr(chatURI),
 			Chats: []ahptypes.SessionChatSummary{
 				{
@@ -263,6 +266,7 @@ func (c *ClientConn) handleCreateSession(ctx context.Context, req *ahptypes.Json
 
 	defaultChatURI := fmt.Sprintf("ahp-chat:/%s", sessionID)
 	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
 
 	// Persist session to store
 	stSess := &store.Session{
@@ -278,26 +282,34 @@ func (c *ClientConn) handleCreateSession(ctx context.Context, req *ahptypes.Json
 		return
 	}
 
+	activeClients := []ahptypes.SessionActiveClient{}
+	if params.ActiveClient != nil {
+		activeClients = append(activeClients, *params.ActiveClient)
+	}
+
 	// Register in-memory session and default chat
 	sessState := &ahptypes.SessionState{
-		Provider:  provider,
-		Title:     title,
-		Status:    ahptypes.SessionStatusIdle,
-		Lifecycle: ahptypes.SessionLifecycleReady,
+		Provider:      provider,
+		Title:         title,
+		Status:        ahptypes.SessionStatusIdle,
+		Lifecycle:     ahptypes.SessionLifecycleReady,
+		ActiveClients: activeClients,
 		Chats: []ahptypes.ChatSummary{
 			{
-				Resource: defaultChatURI,
-				Title:    title,
-				Status:   ahptypes.SessionStatusIdle,
+				Resource:   defaultChatURI,
+				Title:      title,
+				Status:     ahptypes.SessionStatusIdle,
+				ModifiedAt: nowStr,
 			},
 		},
 		DefaultChat: ptr(defaultChatURI),
 	}
 	chatState := &ahptypes.ChatState{
-		Resource: defaultChatURI,
-		Title:    title,
-		Status:   ahptypes.SessionStatusIdle,
-		Turns:    []ahptypes.Turn{},
+		Resource:   defaultChatURI,
+		Title:      title,
+		Status:     ahptypes.SessionStatusIdle,
+		ModifiedAt: nowStr,
+		Turns:      []ahptypes.Turn{},
 	}
 
 	c.host.sessions[params.Channel] = sessState
@@ -311,8 +323,8 @@ func (c *ClientConn) handleCreateSession(ctx context.Context, req *ahptypes.Json
 		Provider:    provider,
 		Title:       title,
 		Status:      ahptypes.SessionStatusIdle,
-		CreatedAt:   now.Format(time.RFC3339),
-		ModifiedAt:  now.Format(time.RFC3339),
+		CreatedAt:   nowStr,
+		ModifiedAt:  nowStr,
 		DefaultChat: ptr(defaultChatURI),
 		Chats: []ahptypes.SessionChatSummary{
 			{
@@ -385,13 +397,15 @@ func (c *ClientConn) handleCreateChat(_ context.Context, req *ahptypes.JsonRpcRe
 	if params.Title != nil && *params.Title != "" {
 		title = *params.Title
 	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	c.host.mu.Lock()
 	c.host.chats[params.Chat] = &ahptypes.ChatState{
-		Resource: params.Chat,
-		Title:    title,
-		Status:   ahptypes.SessionStatusIdle,
-		Turns:    []ahptypes.Turn{},
+		Resource:   params.Chat,
+		Title:      title,
+		Status:     ahptypes.SessionStatusIdle,
+		ModifiedAt: nowStr,
+		Turns:      []ahptypes.Turn{},
 	}
 	c.host.chatToSession[params.Chat] = params.Channel
 	c.host.mu.Unlock()
@@ -400,14 +414,29 @@ func (c *ClientConn) handleCreateChat(_ context.Context, req *ahptypes.JsonRpcRe
 		Value: &ahptypes.SessionChatAddedAction{
 			Type: ahptypes.ActionTypeSessionChatAdded,
 			Summary: ahptypes.ChatSummary{
-				Resource: params.Chat,
-				Title:    title,
-				Status:   ahptypes.SessionStatusIdle,
+				Resource:   params.Chat,
+				Title:      title,
+				Status:     ahptypes.SessionStatusIdle,
+				ModifiedAt: nowStr,
 			},
 		},
 	}, nil)
 
 	c.SendSuccess(req.ID, map[string]any{})
+}
+
+func (c *ClientConn) handleResolveSessionConfig(_ context.Context, req *ahptypes.JsonRpcRequest) {
+	if !c.CheckAuth() {
+		c.SendError(req.ID, ahptypes.ErrorCodeAuthRequired, "authentication required", nil)
+		return
+	}
+	c.SendSuccess(req.ID, ahptypes.ResolveSessionConfigResult{
+		Schema: ahptypes.SessionConfigSchema{
+			Type:       "object",
+			Properties: map[string]ahptypes.SessionConfigPropertySchema{},
+		},
+		Values: map[string]json.RawMessage{},
+	})
 }
 
 func (c *ClientConn) handleRunAutomation(ctx context.Context, req *ahptypes.JsonRpcRequest) {
@@ -469,10 +498,39 @@ func (c *ClientConn) handleDispatchAction(ctx context.Context, notif *ahptypes.J
 
 	switch a := params.Action.Value.(type) {
 	case *ahptypes.ChatTurnStartedAction:
+		// Ensure persisted session/chat is hydrated before applying actions
+		c.host.ensureChatLoaded(ctx, params.Channel)
+		if strings.TrimSpace(a.TurnId) == "" {
+			a.TurnId = uuid.NewString()
+		}
+		if a.StartedAt == "" {
+			a.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		} else if _, err := time.Parse(time.RFC3339Nano, a.StartedAt); err != nil {
+			a.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		}
 		// Echo turn started action to subscribers with sequence number
 		c.host.BroadcastAction(params.Channel, params.Action, origin)
 		// Begin agent turn execution asynchronously
 		go c.host.executeChatTurn(context.Background(), params.Channel, a)
+
+	case *ahptypes.ChatTurnCancelledAction:
+		c.host.cancelTurn(params.Channel, a.TurnId)
+		c.host.BroadcastAction(params.Channel, params.Action, origin)
+
+	case *ahptypes.SessionTitleChangedAction:
+		c.host.BroadcastAction(params.Channel, params.Action, origin)
+		if strings.HasPrefix(params.Channel, "ahp-session:/") {
+			sessionID := strings.TrimPrefix(params.Channel, "ahp-session:/")
+			_ = c.host.store.UpdateSessionTitle(ctx, sessionID, a.Title)
+			c.host.BroadcastNotification("ahp-root://", "root/sessionSummaryChanged", ahptypes.SessionSummaryChangedParams{
+				Channel: "ahp-root://",
+				Session: params.Channel,
+				Changes: ahptypes.PartialSessionSummary{
+					Title:      ptr(a.Title),
+					ModifiedAt: ptr(time.Now().UTC().Format(time.RFC3339)),
+				},
+			})
+		}
 
 	case *ahptypes.AutomationCreateRequestedAction:
 		c.host.mu.Lock()

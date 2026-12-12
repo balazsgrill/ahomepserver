@@ -72,6 +72,7 @@ type Store interface {
 	CreateSession(ctx context.Context, s *Session) error
 	GetSession(ctx context.Context, id string) (*Session, error)
 	ListSessions(ctx context.Context, personaID string, limit int) ([]Session, error)
+	UpdateSessionTitle(ctx context.Context, id, title string) error
 	DeleteSession(ctx context.Context, id string) error
 	AddMessage(ctx context.Context, m *Message) error
 

@@ -14,19 +14,36 @@ import (
 )
 
 func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *ahptypes.ChatTurnStartedAction) {
-	h.mu.RLock()
-	sessionURI, ok := h.chatToSession[chatURI]
-	var provider string
-	if ok {
-		if sess, exists := h.sessions[sessionURI]; exists {
-			provider = sess.Provider
-		}
-	}
-	h.mu.RUnlock()
+	sessionURI, provider := h.ensureChatLoaded(ctx, chatURI)
 
 	sessionID := strings.TrimPrefix(sessionURI, "ahp-session:/")
 	if sessionID == "" {
 		sessionID = strings.TrimPrefix(chatURI, "ahp-chat:/")
+	}
+
+	broadcastStatus := func(status ahptypes.SessionStatus) {
+		if sessionURI == "" {
+			return
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		h.BroadcastAction(sessionURI, ahptypes.StateAction{
+			Value: &ahptypes.SessionChatUpdatedAction{
+				Type: ahptypes.ActionTypeSessionChatUpdated,
+				Chat: chatURI,
+				Changes: ahptypes.PartialChatSummary{
+					Status:     ptr(status),
+					ModifiedAt: ptr(nowStr),
+				},
+			},
+		}, nil)
+		h.BroadcastNotification("ahp-root://", "root/sessionSummaryChanged", ahptypes.SessionSummaryChangedParams{
+			Channel: "ahp-root://",
+			Session: sessionURI,
+			Changes: ahptypes.PartialSessionSummary{
+				ModifiedAt: ptr(nowStr),
+				Status:     ptr(status),
+			},
+		})
 	}
 
 	p, found := h.personas.Get(provider)
@@ -45,11 +62,13 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 				Part: ahptypes.ErrorResponsePart{
 					Kind: ahptypes.ResponsePartKindError,
 					Error: ahptypes.ErrorInfo{
-						Message: fmt.Sprintf("persona/provider %q not found", provider),
+						ErrorType: "persona_not_found",
+						Message:   fmt.Sprintf("persona/provider %q not found", provider),
 					},
 				},
 			},
 		}, nil)
+		broadcastStatus(ahptypes.SessionStatusError)
 		return
 	}
 
@@ -70,40 +89,60 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 		history = storedSess.Messages
 	}
 
-	// 2. Open markdown response part for assistant
-	partID := fmt.Sprintf("part-%s", uuid.NewString()[:8])
-	h.BroadcastAction(chatURI, ahptypes.StateAction{
-		Value: &ahptypes.ChatResponsePartAction{
-			Type:   ahptypes.ActionTypeChatResponsePart,
-			TurnId: turnAction.TurnId,
-			Part: ahptypes.ResponsePart{
-				Value: &ahptypes.MarkdownResponsePart{
-					Kind:    ahptypes.ResponsePartKindMarkdown,
-					Id:      partID,
-					Content: "",
-				},
-			},
-		},
-	}, nil)
+	turnCtx, cancel := context.WithCancel(ctx)
+	h.registerTurnCancel(chatURI, turnAction.TurnId, cancel)
+	defer func() {
+		h.clearTurnCancel(chatURI, turnAction.TurnId)
+		cancel()
+	}()
+
+	broadcastStatus(ahptypes.SessionStatusInProgress)
 
 	startTime := time.Now()
+	var currentPartID string
 	var currentToolID string
 	var currentToolName string
 
 	onEvent := func(ev agent.Event) {
 		switch ev.Type {
+		case "status":
+			if ev.Content != "" {
+				h.BroadcastAction(chatURI, ahptypes.StateAction{
+					Value: &ahptypes.ChatActivityChangedAction{
+						Type:     ahptypes.ActionTypeChatActivityChanged,
+						Activity: ptr(ev.Content),
+					},
+				}, nil)
+			}
 		case "assistant_message":
 			if ev.Content != "" {
+				if currentPartID == "" {
+					currentPartID = fmt.Sprintf("part-%s", uuid.NewString()[:8])
+					h.BroadcastAction(chatURI, ahptypes.StateAction{
+						Value: &ahptypes.ChatResponsePartAction{
+							Type:   ahptypes.ActionTypeChatResponsePart,
+							TurnId: turnAction.TurnId,
+							Part: ahptypes.ResponsePart{
+								Value: &ahptypes.MarkdownResponsePart{
+									Kind:    ahptypes.ResponsePartKindMarkdown,
+									Id:      currentPartID,
+									Content: "",
+								},
+							},
+						},
+					}, nil)
+				}
 				h.BroadcastAction(chatURI, ahptypes.StateAction{
 					Value: &ahptypes.ChatDeltaAction{
 						Type:    ahptypes.ActionTypeChatDelta,
 						TurnId:  turnAction.TurnId,
-						PartId:  partID,
+						PartId:  currentPartID,
 						Content: ev.Content,
 					},
 				}, nil)
 			}
 		case "tool_call":
+			currentPartID = ""
 			currentToolID = fmt.Sprintf("tc-%s-%s", ev.Name, uuid.NewString()[:8])
 			currentToolName = ev.Name
 			h.BroadcastAction(chatURI, ahptypes.StateAction{
@@ -123,6 +162,7 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 					ToolCallId:        currentToolID,
 					InvocationMessage: ahptypes.NewStringOrMarkdownPlain(fmt.Sprintf("Running tool %s...", ev.Name)),
 					ToolInput:         &ahptypes.ToolInput{Inline: ptr(ev.Input)},
+					Confirmed:         ptr(ahptypes.ToolCallConfirmationReasonNotNeeded),
 				},
 			}, nil)
 
@@ -131,6 +171,10 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 			if tcID == "" {
 				tcID = fmt.Sprintf("tc-%s-%s", ev.Name, uuid.NewString()[:8])
 			}
+			toolName := currentToolName
+			if toolName == "" {
+				toolName = ev.Name
+			}
 			h.BroadcastAction(chatURI, ahptypes.StateAction{
 				Value: &ahptypes.ChatToolCallCompleteAction{
 					Type:       ahptypes.ActionTypeChatToolCallComplete,
@@ -138,7 +182,7 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 					ToolCallId: tcID,
 					Result: ahptypes.ToolCallResult{
 						Success:          !strings.HasPrefix(ev.Output, "Error"),
-						PastTenseMessage: ahptypes.NewStringOrMarkdownPlain(fmt.Sprintf("Completed %s", currentToolName)),
+						PastTenseMessage: ahptypes.NewStringOrMarkdownPlain(fmt.Sprintf("Completed %s", toolName)),
 						Content: []ahptypes.ToolResultContent{
 							{
 								Value: &ahptypes.ToolResultTextContent{
@@ -151,11 +195,24 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 				},
 			}, nil)
 			currentToolID = ""
+			currentToolName = ""
 		}
 	}
 
-	generated, _, err := h.runner.RunTurn(ctx, p, sessionID, history, onEvent)
+	generated, _, err := h.runner.RunTurn(turnCtx, p, sessionID, history, onEvent)
 	durationMs := time.Since(startTime).Milliseconds()
+
+	h.BroadcastAction(chatURI, ahptypes.StateAction{
+		Value: &ahptypes.ChatActivityChangedAction{
+			Type:     ahptypes.ActionTypeChatActivityChanged,
+			Activity: nil,
+		},
+	}, nil)
+
+	if turnCtx.Err() != nil {
+		broadcastStatus(ahptypes.SessionStatusIdle)
+		return
+	}
 
 	if err != nil {
 		h.BroadcastAction(chatURI, ahptypes.StateAction{
@@ -166,11 +223,13 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 				Part: ahptypes.ErrorResponsePart{
 					Kind: ahptypes.ResponsePartKindError,
 					Error: ahptypes.ErrorInfo{
-						Message: err.Error(),
+						ErrorType: "agent_error",
+						Message:   err.Error(),
 					},
 				},
 			},
 		}, nil)
+		broadcastStatus(ahptypes.SessionStatusError)
 		return
 	}
 
@@ -188,15 +247,7 @@ func (h *Host) executeChatTurn(ctx context.Context, chatURI string, turnAction *
 		},
 	}, nil)
 
-	// Broadcast root/sessionSummaryChanged so session list stays up to date
-	h.BroadcastNotification("ahp-root://", "root/sessionSummaryChanged", ahptypes.SessionSummaryChangedParams{
-		Channel: "ahp-root://",
-		Session: sessionURI,
-		Changes: ahptypes.PartialSessionSummary{
-			ModifiedAt: ptr(time.Now().UTC().Format(time.RFC3339)),
-			Status:     ptr(ahptypes.SessionStatusIdle),
-		},
-	})
+	broadcastStatus(ahptypes.SessionStatusIdle)
 }
 
 // TriggerAutomation starts an automated workflow run, returning its ahp-automation-run:/<id> URI.

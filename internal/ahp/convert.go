@@ -109,7 +109,7 @@ func WorkflowToAutomationEntry(personaID string, personaName string, wf persona.
 
 // MessagesToTurns converts stored session messages into standard AHP Turns.
 func MessagesToTurns(messages []store.Message) []ahptypes.Turn {
-	var turns []ahptypes.Turn
+	turns := make([]ahptypes.Turn, 0)
 	var currentTurn *ahptypes.Turn
 
 	for _, m := range messages {
@@ -128,7 +128,8 @@ func MessagesToTurns(messages []store.Message) []ahptypes.Turn {
 						Kind: ahptypes.MessageKindUser,
 					},
 				},
-				State: ahptypes.TurnStateComplete,
+				ResponseParts: []ahptypes.ResponsePart{},
+				State:         ahptypes.TurnStateComplete,
 			}
 		case "assistant":
 			if currentTurn == nil {
@@ -142,7 +143,8 @@ func MessagesToTurns(messages []store.Message) []ahptypes.Turn {
 							Kind: ahptypes.MessageKindAgent,
 						},
 					},
-					State: ahptypes.TurnStateComplete,
+					ResponseParts: []ahptypes.ResponsePart{},
+					State:         ahptypes.TurnStateComplete,
 				}
 			}
 			if m.Content != "" {
