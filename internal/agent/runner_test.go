@@ -352,3 +352,75 @@ func TestRunnerCapsMCPToolOutput(t *testing.T) {
 	}
 }
 
+func TestRunnerFailsOnEmptyContentWithoutToolCalls(t *testing.T) {
+	tokens := config.NewTokenResolver("")
+	history := []store.Message{{ID: "u1", Role: "user", Content: "Triage alert"}}
+
+	t.Run("reasoning exhausted max_tokens", func(t *testing.T) {
+		llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"finish_reason": "length",
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "",
+							"reasoning_content": "Thinking Process: analyzing...",
+						},
+					},
+				},
+			})
+		}))
+		defer llmSrv.Close()
+
+		p := &persona.Persona{
+			ID:   "reason-bot",
+			Name: "Reason Bot",
+			LLM:  persona.LLMConfig{Endpoint: llmSrv.URL, Model: "qwen-thinking"},
+		}
+		_, _, err := NewRunner(tokens, 5).RunTurn(context.Background(), p, "sess-empty-reason", history, nil)
+		if err == nil {
+			t.Fatalf("expected error on empty content with reasoning_content, got nil")
+		}
+		for _, want := range []string{"empty content", "length", "reasoning_chars="} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("expected error %q to contain %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("empty content stop", func(t *testing.T) {
+		llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"finish_reason": "stop",
+						"message": map[string]any{
+							"role":    "assistant",
+							"content": "   ",
+						},
+					},
+				},
+			})
+		}))
+		defer llmSrv.Close()
+
+		p := &persona.Persona{
+			ID:   "empty-bot",
+			Name: "Empty Bot",
+			LLM:  persona.LLMConfig{Endpoint: llmSrv.URL, Model: "empty-model"},
+		}
+		_, _, err := NewRunner(tokens, 5).RunTurn(context.Background(), p, "sess-empty-stop", history, nil)
+		if err == nil {
+			t.Fatalf("expected error on empty content, got nil")
+		}
+		for _, want := range []string{"empty content", "stop"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("expected error %q to contain %q", err.Error(), want)
+			}
+		}
+	})
+}
+

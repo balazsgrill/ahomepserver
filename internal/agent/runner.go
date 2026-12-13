@@ -110,9 +110,10 @@ type chatCompletionRequest struct {
 type chatCompletionResponse struct {
 	Choices []struct {
 		Message struct {
-			Role      string           `json:"role"`
-			Content   string           `json:"content"`
-			ToolCalls []store.ToolCall `json:"tool_calls,omitempty"`
+			Role             string           `json:"role"`
+			Content          string           `json:"content"`
+			ReasoningContent string           `json:"reasoning_content,omitempty"`
+			ToolCalls        []store.ToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -485,7 +486,18 @@ func (r *Runner) callLLM(
 		return openAIMessage{}, fmt.Errorf("LLM returned 0 choices")
 	}
 
-	msg := parsed.Choices[0].Message
+	choice := parsed.Choices[0]
+	msg := choice.Message
+	if len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" {
+		if reasoningChars := utf8.RuneCountInString(msg.ReasoningContent); reasoningChars > 0 {
+			return openAIMessage{}, fmt.Errorf(
+				"LLM returned empty content (finish_reason=%q, reasoning_chars=%d; reasoning likely exhausted max_tokens)",
+				choice.FinishReason,
+				reasoningChars,
+			)
+		}
+		return openAIMessage{}, fmt.Errorf("LLM returned empty content (finish_reason=%q)", choice.FinishReason)
+	}
 	return openAIMessage{
 		Role:      "assistant",
 		Content:   msg.Content,
